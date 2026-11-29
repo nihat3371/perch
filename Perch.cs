@@ -482,7 +482,8 @@ class Scene
         for (int i = 0; i < 2; i++)
         {
             float target = Extra[i] != null && T < extraUntil[i] ? 1 : 0;
-            vis[i] = target > vis[i] ? Math.Min(1, vis[i] + (float)dt / 0.35f) : Math.Max(0, vis[i] - (float)dt / 0.35f);
+            if (target > vis[i]) vis[i] = Math.Min(1, vis[i] + (float)dt / 0.35f);
+            else if (target < vis[i]) vis[i] = Math.Max(0, vis[i] - (float)dt / 0.35f);
         }
         if (Mx > Hi) { Mx = Math.Max(Hi, Mx - 160 * dt); Dir = -1; } // a card slid over: step aside
         if (Tx > Hi) Tx = Hi;
