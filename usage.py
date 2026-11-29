@@ -10,7 +10,6 @@ EXE = str(Path.home() / ".local/bin/claude.exe")
 CWD = os.environ.get("PERCH_CWD", str(HERE.parent))
 ANSI = re.compile(r"\x1b\[[0-9;?<>=]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[=>]")
 MON = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-AY = "Oca Şub Mar Nis May Haz Tem Ağu Eyl Eki Kas Ara".split()
 
 
 def clock(t):
@@ -26,7 +25,7 @@ def clock(t):
 def nice(reset):
     m = re.match(r"([A-Z][a-z]{2}) (\d+), (.+)", reset)
     if m and m[1] in MON:
-        return f"{m[2]} {AY[MON.index(m[1])]} {clock(m[3])}"
+        return f"{m[2]} {m[1]} {clock(m[3])}"
     return clock(reset)
 
 

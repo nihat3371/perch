@@ -29,6 +29,24 @@ static class N
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
 }
 
+// UI language: US English by default, Turkish as an option (right-click menu or --lang tr)
+static class L
+{
+    public static bool Tr;
+    public static string T(string en, string tr) { return Tr ? tr : en; }
+    public static string Pct(int n) { return Tr ? "%" + n : n + "%"; }
+    static readonly string[] En = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".Split(' '), Ay = "Oca Şub Mar Nis May Haz Tem Ağu Eyl Eki Kas Ara".Split(' ');
+    public static string Months(string s) { if (Tr) for (int i = 0; i < 12; i++) s = s.Replace(En[i], Ay[i]); return s; }
+    const string Key = @"Software\Perch";
+    public static bool Load()
+    {
+        bool old = Tr;
+        try { using (var k = Registry.CurrentUser.OpenSubKey(Key)) Tr = k != null && (k.GetValue("Lang") as string) == "tr"; } catch { }
+        return old != Tr;
+    }
+    public static void Save(bool tr) { using (var k = Registry.CurrentUser.CreateSubKey(Key)) k.SetValue("Lang", tr ? "tr" : "en"); Tr = tr; }
+}
+
 static class Program
 {
     public static readonly string Dir = AppDomain.CurrentDomain.BaseDirectory;
@@ -38,8 +56,10 @@ static class Program
     static int Main(string[] a)
     {
         if (a.Length > 0 && a[0] == "--hook") return Hook();
+        if (a.Length > 1 && a[0] == "--lang") { L.Save(a[1] == "tr"); return 0; }
+        L.Load();
         N.SetProcessDPIAware();
-        if (a.Length > 1 && a[0] == "--shot") { Shots.Render(a[1]); return 0; }
+        if (a.Length > 1 && a[0] == "--shot") { L.Tr = a.Length > 2 && a[2] == "tr"; Shots.Render(a[1]); return 0; }
         bool fresh;
         using (var m = new Mutex(true, "PerchTaskbarClaude", out fresh))
         {
@@ -101,14 +121,7 @@ class Perch : Form
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; DoubleBuffered = true;
         StartPosition = FormStartPosition.Manual; Size = new Size(W, 40); Text = "Perch";
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Kotaları yenile", null, (s, e) => { RefreshQuota(); RefreshExtras(); });
-        menu.Items.Add("Çay molası ver", null, (s, e) => sc.ForceAct("tea", 12));
-        var auto = new ToolStripMenuItem("Windows açılınca başlat") { Checked = AutoStart };
-        auto.Click += (s, e) => { AutoStart = !AutoStart; auto.Checked = AutoStart; };
-        menu.Items.Add(auto);
-        menu.Items.Add("Çıkış", null, (s, e) => Close());
-        ContextMenuStrip = menu;
+        BuildMenu();
         sc.Q = Quota.Load(); sc.Extra = Quota.LoadExtras();
         anim.Interval = 40; anim.Tick += (s, e) => Frame();
         slow.Interval = 500; slow.Tick += (s, e) => Watch();
@@ -116,6 +129,25 @@ class Perch : Form
         Place(); ReadStates(); RefreshQuota(); RefreshExtras(); UpdateTip();
         sc.Greet(); sc.ShowExtra(0, 8); sc.ShowExtra(1, 8);
     }
+
+    void BuildMenu()
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(L.T("Refresh quotas", "Kotaları yenile"), null, (s, e) => { RefreshQuota(); RefreshExtras(); });
+        menu.Items.Add(L.T("Tea break", "Çay molası ver"), null, (s, e) => sc.ForceAct("tea", 12));
+        var auto = new ToolStripMenuItem(L.T("Start with Windows", "Windows açılınca başlat")) { Checked = AutoStart };
+        auto.Click += (s, e) => { AutoStart = !AutoStart; auto.Checked = AutoStart; };
+        menu.Items.Add(auto);
+        var lang = new ToolStripMenuItem(L.T("Language", "Dil"));
+        lang.DropDownItems.Add(new ToolStripMenuItem("English", null, (s, e) => SetLang(false)) { Checked = !L.Tr });
+        lang.DropDownItems.Add(new ToolStripMenuItem("Türkçe", null, (s, e) => SetLang(true)) { Checked = L.Tr });
+        menu.Items.Add(lang);
+        menu.Items.Add(L.T("Quit", "Çıkış"), null, (s, e) => Close());
+        var old = ContextMenuStrip; ContextMenuStrip = menu;
+        if (old != null) BeginInvoke((Action)(() => old.Dispose()));
+    }
+
+    void SetLang(bool tr) { L.Save(tr); BeginInvoke((Action)(() => { BuildMenu(); UpdateTip(); })); }
 
     protected override CreateParams CreateParams
     {
@@ -155,6 +187,7 @@ class Perch : Form
         IntPtr tray = N.FindWindowEx(tb, IntPtr.Zero, "TrayNotifyWnd", null);
         int right = tray != IntPtr.Zero && N.GetWindowRect(tray, out n) ? n.L : t.Rt - 300;
         if (t.B - t.T > t.Rt - t.L) return Rectangle.Empty; // vertical taskbar: skip
+        if (t.T >= Screen.PrimaryScreen.Bounds.Bottom - 4) return Rectangle.Empty; // auto-hidden taskbar
         return new Rectangle(right - W - 8, t.T, W, t.B - t.T);
     }
 
@@ -188,7 +221,8 @@ class Perch : Form
 
     void Watch()
     {
-        if (FullscreenApp()) { if (Visible) { Hide(); anim.Stop(); } }
+        if (L.Load()) { BuildMenu(); UpdateTip(); }
+        if (FullscreenApp() || Spot().IsEmpty) { if (Visible) { Hide(); anim.Stop(); } }
         else
         {
             if (!Visible) { Show(); anim.Start(); }
@@ -251,8 +285,8 @@ class Perch : Form
                     var old = sc.Q; var nq = Quota.Load();
                     if (nq != null)
                     {
-                        if (old != null && nq.SU + 30 < old.SU) { sc.Confetti(); sc.Say("Kota yenilendi!", 4); }
-                        else if (old != null && nq.SU >= 90 && old.SU < 90) sc.Say("Kota azaldı, idareli!", 4);
+                        if (old != null && nq.SU + 30 < old.SU) { sc.Confetti(); sc.Say(L.T("Quota reset!", "Kota yenilendi!"), 4); }
+                        else if (old != null && nq.SU >= 90 && old.SU < 90) sc.Say(L.T("Quota running low, go easy!", "Kota azaldı, idareli!"), 4);
                         else Compare(0, old, nq);
                         sc.Q = nq;
                     }
@@ -324,14 +358,15 @@ class Perch : Form
         var sb = new StringBuilder();
         string[] longName = { "Claude", "Gemini (Antigravity)", "DeepSeek (OpenCode Go)" };
         var all = new[] { sc.Q, sc.Extra[0], sc.Extra[1] };
+        Func<int, string, string> row = (u, rs) => u < 0 ? "—" : L.Pct(100 - u) + L.T(" left", " kaldı") + (rs != "" ? " (" + L.Months(rs) + ")" : "");
         for (int i = 0; i < 3; i++)
         {
             var q = all[i];
-            if (q == null) { if (i == 0) sb.AppendLine("Claude: kota okunamadı"); continue; }
-            Func<int, string, string> row = (u, rs) => u < 0 ? "—" : "%" + (100 - u) + " kaldı" + (rs != "" ? " (" + rs + ")" : "");
-            sb.AppendLine(longName[i] + "  ·  5 saat: " + row(q.SU, q.SR) + "  ·  hafta: " + row(q.WU, q.WR));
+            if (q == null) { if (i == 0) sb.AppendLine(L.T("Claude: quota could not be read", "Claude: kota okunamadı")); continue; }
+            sb.AppendLine(longName[i] + "  ·  " + L.T("5 hours: ", "5 saat: ") + row(q.SU, q.SR) + "  ·  " + L.T("week: ", "hafta: ") + row(q.WU, q.WR));
         }
-        sb.Append("Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotaya tıkla: yenile + hepsini göster");
+        sb.Append(L.T("Click Claude: pet it · Click empty space: it walks there · Click a quota: refresh and show all",
+                      "Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotaya tıkla: yenile + hepsini göster"));
         tip.SetToolTip(this, sb.ToString());
     }
 
@@ -359,9 +394,11 @@ class Scene
     static float Ease(float v) { return v * v * (3 - 2 * v); }
     public void ShowExtra(int i, double secs) { extraUntil[i] = Math.Max(extraUntil[i], T + secs); }
     static readonly Color Body = Color.FromArgb(217, 119, 87), Leg = Color.FromArgb(170, 88, 62), Eye = Color.FromArgb(28, 22, 20);
-    static readonly string[] Think = { "Düşünüyor", "Kafa yoruyor", "Demleniyor", "Kurcalıyor", "Tasarlıyor", "Çözüyor", "Hesaplıyor", "Plan kuruyor" };
-    static readonly string[] Idle = { "Bugün ne yapıyoruz?", "Çay demledim", "Bir şey lazımsa buradayım", "Hmm…", "Kod yazalım mı?", "Biraz sıkıldım", "Mola iyidir", "Ekranın çok güzel", "Su içmeyi unutma" };
-    static readonly string[] PetLines = { "Hihi", "Mrr ♥", "Gıdıklanıyorum!", "Yine yap!", "♥" };
+    static string[] Think { get { return L.Tr ? new[] { "Düşünüyor", "Kafa yoruyor", "Demleniyor", "Kurcalıyor", "Tasarlıyor", "Çözüyor", "Hesaplıyor", "Plan kuruyor" }
+                                                : new[] { "Thinking", "Pondering", "Brewing", "Tinkering", "Designing", "Solving", "Computing", "Plotting" }; } }
+    static string[] Idle { get { return L.Tr ? new[] { "Bugün ne yapıyoruz?", "Çay demledim", "Bir şey lazımsa buradayım", "Hmm…", "Kod yazalım mı?", "Biraz sıkıldım", "Mola iyidir", "Ekranın çok güzel", "Su içmeyi unutma" }
+                                               : new[] { "What are we making today?", "I made tea", "I'm here if you need me", "Hmm…", "Shall we write some code?", "A little bored", "Breaks are good", "Nice screen", "Drink some water" }; } }
+    static string[] PetLines { get { return L.Tr ? new[] { "Hihi", "Mrr ♥", "Gıdıklanıyorum!", "Yine yap!", "♥" } : new[] { "Hehe", "Purr ♥", "That tickles!", "Again!", "♥" }; } }
     static readonly string Spin = "·✢✳✶✻✽✻✶✳✢";
     static readonly Color[] Conf = { Color.FromArgb(217, 119, 87), Color.FromArgb(250, 200, 70), Color.FromArgb(108, 191, 108), Color.FromArgb(110, 170, 240), Color.FromArgb(230, 120, 190) };
 
@@ -411,7 +448,7 @@ class Scene
     public void Greet()
     {
         int h = DateTime.Now.Hour;
-        Say(h >= 5 && h < 11 ? "Günaydın!" : h < 17 ? "Selam!" : h < 22 ? "İyi akşamlar!" : "Gece kuşu musun?", 4);
+        Say(h >= 5 && h < 11 ? L.T("Good morning!", "Günaydın!") : h < 17 ? L.T("Hi!", "Selam!") : h < 22 ? L.T("Good evening!", "İyi akşamlar!") : L.T("Night owl, huh?", "Gece kuşu musun?"), 4);
         ForceAct("wave", 2.5);
     }
 
@@ -424,7 +461,7 @@ class Scene
     public void WalkTo(float x)
     {
         if (State != "idle" && State != "sleep") return;
-        if (State == "sleep") { State = "idle"; Say("Hı? Uyandım!", 2); }
+        if (State == "sleep") { State = "idle"; Say(L.T("Huh? I'm up!", "Hı? Uyandım!"), 2); }
         Tx = Clamp(x - SW / 2f, Lo, Hi); ForceAct("walk", 10);
     }
 
@@ -488,7 +525,7 @@ class Scene
         if (Mx > Hi) { Mx = Math.Max(Hi, Mx - 160 * dt); Dir = -1; } // a card slid over: step aside
         if (Tx > Hi) Tx = Hi;
 
-        if (HasMouse && !wasNear && T - awaySince > 25 && State == "idle" && Act != "walk") { ForceAct("wave", 2.2); Say("Selam!", 2); }
+        if (HasMouse && !wasNear && T - awaySince > 25 && State == "idle" && Act != "walk") { ForceAct("wave", 2.2); Say(L.T("Hi!", "Selam!"), 2); }
         if (!HasMouse && wasNear) awaySince = T;
         wasNear = HasMouse;
 
@@ -666,8 +703,8 @@ class Scene
         string text = say; bool spin = false; Color fill = Color.FromArgb(238, 236, 232), ink = Color.FromArgb(40, 34, 30);
         if (State == "think") { text = Think[(int)(t / 4) % Think.Length] + "…"; spin = true; }
         else if (State == "tool") { text = ToolText(Detail); spin = true; }
-        else if (State == "wait") { text = "Seni bekliyor!"; fill = Color.FromArgb(250, 205, 80); }
-        else if (State == "done" && say == null) text = "Bitti ✓";
+        else if (State == "wait") { text = L.T("Waiting for you!", "Seni bekliyor!"); fill = Color.FromArgb(250, 205, 80); }
+        else if (State == "done" && say == null) text = L.T("Done ✓", "Bitti ✓");
         if ((State == "think" || State == "tool") && Busy > 1) text += "  ×" + Busy;
         if (text != null) Bubble(g, text, spin, fill, ink, ox, H, t);
 
@@ -743,18 +780,18 @@ class Scene
 
     static string ToolText(string tool)
     {
-        if (tool.StartsWith("mcp__Claude_Browser") || tool.StartsWith("mcp__claude-in-chrome")) return "Tarayıcıda geziyor";
-        if (tool.StartsWith("mcp__computer-use")) return "Ekranına bakıyor";
+        if (tool.StartsWith("mcp__Claude_Browser") || tool.StartsWith("mcp__claude-in-chrome")) return L.T("Browsing", "Tarayıcıda geziyor");
+        if (tool.StartsWith("mcp__computer-use")) return L.T("Looking at your screen", "Ekranına bakıyor");
         switch (tool)
         {
-            case "Bash": case "PowerShell": return "Terminalde koşturuyor";
-            case "Edit": case "Write": case "NotebookEdit": return "Kod yazıyor";
-            case "Read": return "Dosya okuyor";
-            case "Grep": case "Glob": return "Arıyor";
-            case "WebSearch": case "WebFetch": return "Webde araştırıyor";
-            case "Agent": case "Task": return "Yardımcı çağırdı";
-            case "Monitor": return "Nöbet tutuyor";
-            default: return tool.StartsWith("mcp__") ? "Araç kullanıyor" : "Çalışıyor";
+            case "Bash": case "PowerShell": return L.T("Running commands", "Terminalde koşturuyor");
+            case "Edit": case "Write": case "NotebookEdit": return L.T("Writing code", "Kod yazıyor");
+            case "Read": return L.T("Reading files", "Dosya okuyor");
+            case "Grep": case "Glob": return L.T("Searching", "Arıyor");
+            case "WebSearch": case "WebFetch": return L.T("Searching the web", "Webde araştırıyor");
+            case "Agent": case "Task": return L.T("Called a helper", "Yardımcı çağırdı");
+            case "Monitor": return L.T("Keeping watch", "Nöbet tutuyor");
+            default: return tool.StartsWith("mcp__") ? L.T("Using a tool", "Araç kullanıyor") : L.T("Working", "Çalışıyor");
         }
     }
 
@@ -766,7 +803,7 @@ class Scene
         drops.RemoveAll(d => d.Card == card && d.Row == row);
         drops.Add(new Drop { Card = card, Row = row, Amount = amount, At = T });
         if (card > 0) ShowExtra(card - 1, 25);
-        if (amount >= 2 && State == "idle" && say == null) Say("Nom! " + Names[card] + " −%" + amount, 3);
+        if (amount >= 2 && State == "idle" && say == null) Say("Nom! " + Names[card] + " −" + L.Pct(amount), 3);
     }
 
     void DrawQuota(Graphics g, Color bg)
@@ -808,7 +845,7 @@ class Scene
             for (int i = 0; i < 2; i++)
             {
                 float y = (float)Math.Round(H / 2f + (i == 0 ? -7 : 7));
-                g.DrawString(i == 0 ? "5s" : "hf", f, dim, r.X + 25, y, mid);
+                g.DrawString(i == 0 ? L.T("5h", "5s") : L.T("wk", "hf"), f, dim, r.X + 25, y, mid);
                 int used = q == null ? -1 : i == 0 ? q.SU : q.WU;
                 var bar = new RectangleF(r.X + 45, y - 2.5f, 42, 5);
                 Drop drop = drops.Find(d => d.Card == card && d.Row == i);
@@ -826,7 +863,7 @@ class Scene
                         g.Clip = clip;
                     }
                 }
-                string s = used < 0 ? (busy && q == null ? "…" : "—") : "%" + (100 - used);
+                string s = used < 0 ? (busy && q == null ? "…" : "—") : L.Pct(100 - used);
                 Brush pb = stale ? dim : fg;
                 SolidBrush red = null;
                 Color dc = drop != null && drop.Amount < 0 ? Color.FromArgb(120, 210, 120) : Color.FromArgb(245, 120, 100);
@@ -925,7 +962,7 @@ class Quota
         {
             if (v == null) return "";
             var dt = DateTimeOffset.FromUnixTimeSeconds((long)Convert.ToDouble(v)).LocalDateTime;
-            return day ? dt.ToString("d MMM HH:mm", new System.Globalization.CultureInfo("tr-TR")) : dt.ToString("HH:mm");
+            return day ? dt.ToString("d MMM HH:mm", System.Globalization.CultureInfo.InvariantCulture) : dt.ToString("HH:mm");
         };
         q.SR = fmt(sr, false); q.WR = fmt(wr, true);
         return q;

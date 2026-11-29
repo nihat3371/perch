@@ -16,7 +16,7 @@ It shows what Claude Code is doing right now. While Claude thinks, it shows the 
 - It hides while a full-screen app is in front, so it never sits on top of a video.
 - About 35 MB of RAM and around 1% of one CPU core. It slows down while asleep and stops drawing while hidden.
 
-The UI text is Turkish.
+The UI is in English. Turkish is under right click → *Language*, or run `Perch.exe --lang tr` once.
 
 ## How the quota is read
 
@@ -44,12 +44,12 @@ Needs Windows 10 or 11, the Claude Code CLI at `~/.local/bin/claude.exe`, and Py
 }
 ```
 
-4. Run `Perch.exe`. Right click it for *Start with Windows*, a tea break, or *Quit*.
+4. Run `Perch.exe`. Right click it for *Start with Windows*, *Language*, a tea break, or *Quit*.
 
 ## Notes
 
 - It sits just left of the tray and is 920 px wide. If your taskbar is full of app buttons, they will end up under it.
-- A vertical taskbar is not supported.
+- A vertical taskbar is not supported. With an auto-hiding taskbar, Perch hides along with it.
 - `Perch.exe --shot out.png` draws every state into one image without opening a window.
 
 ## License
