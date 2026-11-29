@@ -11,7 +11,7 @@ It shows what Claude Code is doing right now. While Claude thinks, it shows the 
 - Reads Claude Code hook events, so every session counts: the terminal, the desktop app, the IDE plugins. If two sessions work at once, it shows `×2`.
 - When idle it keeps itself busy: walks around, drinks tea, reads a book, chases a butterfly, says something now and then. Its eyes follow your mouse.
 - Click it to pet it. Click an empty spot and it walks there. Click the quota card to refresh it.
-- When a quota drops, the card flashes and shows how much went (`−2`). When the 5-hour window resets, confetti.
+- When a quota changes, the card flashes and shows how much went or came back (`−2`, `+5`). When the 5-hour window resets, confetti.
 - Stars come out at night.
 - It hides while a full-screen app is in front, so it never sits on top of a video.
 - About 35 MB of RAM and around 1% of one CPU core. It slows down while asleep and stops drawing while hidden.
@@ -22,7 +22,7 @@ The UI text is Turkish.
 
 There is no public API for the subscription quota. `usage.py` opens `claude` in a hidden terminal, types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It runs every 5 minutes and takes about 4 seconds.
 
-If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../Gauge/gauge.py`), Perch also shows Gemini (Antigravity) and DeepSeek (OpenCode Go) quotas from it, every 10 minutes. Without Gauge you get only the Claude card.
+If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../Gauge/gauge.py`), Perch also reads Gemini (Antigravity) and DeepSeek (OpenCode Go) quotas from it, every 10 minutes. The Claude card always shows. The other two slide out from behind it for 25 seconds when their numbers go up or down, and for 10 seconds when you click the card. Without Gauge you get only the Claude card.
 
 ## Setup
 

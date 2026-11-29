@@ -114,7 +114,7 @@ class Perch : Form
         slow.Interval = 500; slow.Tick += (s, e) => Watch();
         anim.Start(); slow.Start();
         Place(); ReadStates(); RefreshQuota(); RefreshExtras(); UpdateTip();
-        sc.Greet();
+        sc.Greet(); sc.ShowExtra(0, 8); sc.ShowExtra(1, 8);
     }
 
     protected override CreateParams CreateParams
@@ -267,8 +267,8 @@ class Perch : Form
     void Compare(int card, Quota old, Quota nq)
     {
         if (old == null || nq == null) return;
-        if (old.SU >= 0 && nq.SU > old.SU) sc.Drop_(card, 0, nq.SU - old.SU);
-        if (old.WU >= 0 && nq.WU > old.WU) sc.Drop_(card, 1, nq.WU - old.WU);
+        if (old.SU >= 0 && nq.SU >= 0 && nq.SU != old.SU) sc.Drop_(card, 0, nq.SU - old.SU);
+        if (old.WU >= 0 && nq.WU >= 0 && nq.WU != old.WU) sc.Drop_(card, 1, nq.WU - old.WU);
     }
 
     void RefreshExtras()
@@ -331,14 +331,14 @@ class Perch : Form
             Func<int, string, string> row = (u, rs) => u < 0 ? "—" : "%" + (100 - u) + " kaldı" + (rs != "" ? " (" + rs + ")" : "");
             sb.AppendLine(longName[i] + "  ·  5 saat: " + row(q.SU, q.SR) + "  ·  hafta: " + row(q.WU, q.WR));
         }
-        sb.Append("Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotaya tıkla: yenile");
+        sb.Append("Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotaya tıkla: yenile + hepsini göster");
         tip.SetToolTip(this, sb.ToString());
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
-        if (e.X > Width - sc.Panel) { RefreshQuota(); RefreshExtras(); }
+        if (e.X > Width - sc.Panel) { RefreshQuota(); RefreshExtras(); sc.ShowExtra(0, 10); sc.ShowExtra(1, 10); }
         else if (sc.MascotRect.Contains(e.Location)) sc.Pet();
         else sc.WalkTo(e.X);
     }
@@ -352,7 +352,12 @@ class Particle { public float X, Y, VX, VY, Life, Max, Size; public Color C; pub
 class Scene
 {
     public const int S = 3, SW = 14 * S;
-    public int Panel { get { return Extra[0] != null || Extra[1] != null ? 452 : 160; } }
+    // Claude's card always shows; Gemini/DeepSeek slide out only when their numbers change
+    public int Panel { get { float n = 0; for (int i = 0; i < 2; i++) if (Extra[i] != null) n += Ease(vis[i]); return (int)(160 + n * 148); } }
+    readonly double[] extraUntil = new double[2];
+    readonly float[] vis = new float[2];
+    static float Ease(float v) { return v * v * (3 - 2 * v); }
+    public void ShowExtra(int i, double secs) { extraUntil[i] = Math.Max(extraUntil[i], T + secs); }
     static readonly Color Body = Color.FromArgb(217, 119, 87), Leg = Color.FromArgb(170, 88, 62), Eye = Color.FromArgb(28, 22, 20);
     static readonly string[] Think = { "Düşünüyor", "Kafa yoruyor", "Demleniyor", "Kurcalıyor", "Tasarlıyor", "Çözüyor", "Hesaplıyor", "Plan kuruyor" };
     static readonly string[] Idle = { "Bugün ne yapıyoruz?", "Çay demledim", "Bir şey lazımsa buradayım", "Hmm…", "Kod yazalım mı?", "Biraz sıkıldım", "Mola iyidir", "Ekranın çok güzel", "Su içmeyi unutma" };
@@ -389,7 +394,7 @@ class Scene
     float Lo { get { return 6; } }
     float Hi { get { return Width - Panel - SW - 20; } }
     bool Night { get { if (NightOverride.HasValue) return NightOverride.Value; int h = DateTime.Now.Hour; return h >= 21 || h < 6; } }
-    public bool Calm { get { return State == "sleep" && parts.Count == 0 && say == null; } }
+    public bool Calm { get { return State == "sleep" && parts.Count == 0 && say == null && vis[0] == 0 && vis[1] == 0; } }
     public Rectangle MascotRect { get { return new Rectangle((int)Mx - 2, Height - 32, SW + 4, 30); } }
 
     // ---- control ----
@@ -474,6 +479,13 @@ class Scene
             if (p.Life <= 0) parts.RemoveAt(i);
         }
         if (say != null && T > sayUntil) say = null;
+        for (int i = 0; i < 2; i++)
+        {
+            float target = Extra[i] != null && T < extraUntil[i] ? 1 : 0;
+            vis[i] = target > vis[i] ? Math.Min(1, vis[i] + (float)dt / 0.35f) : Math.Max(0, vis[i] - (float)dt / 0.35f);
+        }
+        if (Mx > Hi) { Mx = Math.Max(Hi, Mx - 160 * dt); Dir = -1; } // a card slid over: step aside
+        if (Tx > Hi) Tx = Hi;
 
         if (HasMouse && !wasNear && T - awaySince > 25 && State == "idle" && Act != "walk") { ForceAct("wave", 2.2); Say("Selam!", 2); }
         if (!HasMouse && wasNear) awaySince = T;
@@ -747,21 +759,30 @@ class Scene
 
     public static readonly string[] Names = { "Claude", "Gemini", "DeepSeek" };
 
-    // a quota went down: float "−2%" on that card, and say it if nothing else is going on
+    // a quota changed: amount > 0 means less is left. Float "−2" / "+5" on the card.
     public void Drop_(int card, int row, int amount)
     {
+        drops.RemoveAll(d => d.Card == card && d.Row == row);
         drops.Add(new Drop { Card = card, Row = row, Amount = amount, At = T });
-        if (amount >= 2 && (State == "idle") && say == null) Say("Nom! " + Names[card] + " −%" + amount, 3);
+        if (card > 0) ShowExtra(card - 1, 25);
+        if (amount >= 2 && State == "idle" && say == null) Say("Nom! " + Names[card] + " −%" + amount, 3);
     }
 
     void DrawQuota(Graphics g, Color bg)
     {
         drops.RemoveAll(d => T - d.At > 6);
-        bool extras = Extra[0] != null || Extra[1] != null;
-        var list = extras ? new[] { Q, Extra[0], Extra[1] } : new[] { Q };
-        float cw = 142, gap = 6, x = Width - 4 - list.Length * cw - (list.Length - 1) * gap;
-        for (int i = 0; i < list.Length; i++)
-            DrawCard(g, bg, i, list[i], new RectangleF(x + i * (cw + gap), 4, cw, Height - 8), i == 0 ? Refreshing : ExtraRefreshing);
+        float cw = 142, gap = 6, x = Width - 4 - cw;
+        DrawCard(g, bg, 0, Q, new RectangleF(x, 4, cw, Height - 8), Refreshing);
+        for (int i = 0; i < 2; i++)
+        {
+            if (Extra[i] == null || vis[i] <= 0.01f) continue;
+            float w = (cw + gap) * Ease(vis[i]);
+            x -= w;
+            var st = g.Save();
+            g.SetClip(new RectangleF(x, 0, Math.Max(0, w - gap + 1), Height)); // slides out from behind the card on its right
+            DrawCard(g, bg, i + 1, Extra[i], new RectangleF(x, 4, cw, Height - 8), ExtraRefreshing);
+            g.Restore(st);
+        }
     }
 
     void DrawCard(Graphics g, Color bg, int card, Quota q, RectangleF r, bool busy)
@@ -807,7 +828,8 @@ class Scene
                 string s = used < 0 ? (busy && q == null ? "…" : "—") : "%" + (100 - used);
                 Brush pb = stale ? dim : fg;
                 SolidBrush red = null;
-                if (drop != null) { red = new SolidBrush(Color.FromArgb(245, 120, 100)); pb = red; }
+                Color dc = drop != null && drop.Amount < 0 ? Color.FromArgb(120, 210, 120) : Color.FromArgb(245, 120, 100);
+                if (drop != null) { red = new SolidBrush(dc); pb = red; }
                 g.DrawString(s, fb, pb, r.Right - 6, y, right);
                 if (drop != null)
                 {
@@ -815,8 +837,8 @@ class Scene
                     if (age < 3.5)
                     {
                         float pw = g.MeasureString(s, fb).Width;
-                        using (var db = new SolidBrush(Color.FromArgb((int)(255 * (1 - age / 3.5)), 245, 120, 100)))
-                            g.DrawString("−" + drop.Amount, df, db, r.Right - 6 - pw - 1, y - (float)age * 3, right);
+                        using (var db = new SolidBrush(Color.FromArgb((int)(255 * (1 - age / 3.5)), dc)))
+                            g.DrawString((drop.Amount > 0 ? "−" : "+") + Math.Abs(drop.Amount), df, db, r.Right - 6 - pw - 1, y - (float)age * 3, right);
                     }
                     red.Dispose();
                 }
@@ -849,7 +871,8 @@ static class Shots
                 for (int k = 0; k < 10; k++) sc.Step(0.04);
                 if (n == "tea" || n == "book" || n == "butterfly" || n == "wave") sc.ForceAct(n, 20);
                 if (n == "pet") { sc.Pet(); sc.Hover = true; }
-                if (n == "tea") { sc.Drop_(0, 0, 2); sc.Drop_(1, 1, 3); }
+                if (n == "tea") { sc.Drop_(0, 0, 2); sc.Drop_(1, 1, 3); sc.Drop_(2, 0, -5); }
+                if (n == "book") { sc.ShowExtra(0, 20); }
                 for (int k = 0; k < (n == "butterfly" ? 40 : n == "done" ? 12 : 8); k++) sc.Step(0.04);
                 var c = g.BeginContainer();
                 g.TranslateTransform(0, h * i); g.SetClip(new Rectangle(0, 0, w, h));
