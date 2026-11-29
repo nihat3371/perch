@@ -97,6 +97,7 @@ static class Program
         if (a.Length > 1 && a[0] == "--lang") { L.Save(a[1] == "tr"); return 0; }
         L.Load();
         N.SetProcessDPIAware();
+        if (a.Length > 0 && a[0] == "--quick") { Perch.QuickRead(); return 0; } // test hook: hover refresh path
         if (a.Length > 1 && a[0] == "--shot") { L.Tr = a.Length > 2 && a[2] == "tr"; Shots.Render(a[1]); return 0; }
         bool fresh;
         using (var m = new Mutex(true, "PerchTaskbarClaude", out fresh))
@@ -151,7 +152,9 @@ class Perch : Form
     readonly Scene sc = new Scene(W, Environment.TickCount);
     Color bg = Color.FromArgb(32, 32, 32);
     double lastTick, doneAt = -99;
-    bool refreshing, extraRefreshing;
+    bool refreshing, extraRefreshing, quickRunning, wasOverCards;
+    DateTime lastQuick = DateTime.MinValue;
+    static readonly object fileLock = new object();
     DateTime lastQuota = DateTime.MinValue, lastExtra = DateTime.MinValue;
     static readonly string Gauge = Path.GetFullPath(Path.Combine(Program.Dir, "..", "Gauge", "gauge.py"));
 
@@ -211,6 +214,10 @@ class Perch : Form
         sc.HasMouse = ly > -170 && ly < Height + 5 && lx > -120 && lx < Width + 40;
         sc.MouseX = lx; sc.MouseY = ly;
         sc.Hover = sc.MascotRect.Contains((int)lx, (int)ly);
+        // hovering the quota cards shows all of them; only the instant source (DeepSeek, local DB) refreshes
+        bool overCards = lx >= Width - sc.Panel && lx < Width && ly >= 0 && ly < Height;
+        if (overCards) { sc.ShowExtra(0, 1.2); sc.ShowExtra(1, 1.2); if (!wasOverCards) QuickExtras(); }
+        wasOverCards = overCards;
         sc.Step(dt);
         anim.Interval = sc.Calm ? 110 : 40;
         Invalidate();
@@ -341,6 +348,39 @@ class Perch : Form
         if (old.WU >= 0 && nq.WU >= 0 && nq.WU != old.WU) sc.Drop_(card, 1, nq.WU - old.WU);
     }
 
+    // DeepSeek only (gauge.py --go reads a local DB, ~1.5 s); at most every 30 s
+    void QuickExtras()
+    {
+        if (quickRunning || extraRefreshing || !File.Exists(Gauge) || (DateTime.Now - lastQuick).TotalSeconds < 30) return;
+        quickRunning = true; lastQuick = DateTime.Now;
+        new Thread(() =>
+        {
+            QuickRead();
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    var nx = Quota.LoadExtras();
+                    Compare(2, sc.Extra[1], nx[1]); if (nx[1] != null) sc.Extra[1] = nx[1];
+                    quickRunning = false; UpdateTip();
+                }));
+            }
+            catch { }
+        }) { IsBackground = true }.Start();
+    }
+
+    public static void QuickRead()
+    {
+        try
+        {
+            string tmp = Path.Combine(Program.Dir, "go.tmp");
+            Hidden.Run("python \"" + Gauge + "\" --go", Path.GetDirectoryName(Gauge), tmp, 15000);
+            string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
+            if (o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
+        }
+        catch { }
+    }
+
     void RefreshExtras()
     {
         if (extraRefreshing || !File.Exists(Gauge)) return;
@@ -352,7 +392,7 @@ class Perch : Form
                 string tmp = Path.Combine(Program.Dir, "extras.tmp");
                 Hidden.Run("python \"" + Gauge + "\" --json", Path.GetDirectoryName(Gauge), tmp, 90000);
                 string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
-                if (o.TrimStart().StartsWith("{")) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
+                if (o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
             }
             catch { }
             try
@@ -400,8 +440,8 @@ class Perch : Form
             if (q == null) { if (i == 0) sb.AppendLine(L.T("Claude: quota could not be read", "Claude: kota okunamadı")); continue; }
             sb.AppendLine(longName[i] + "  ·  " + L.T("5 hours: ", "5 saat: ") + row(q.SU, q.SR) + "  ·  " + L.T("week: ", "hafta: ") + row(q.WU, q.WR));
         }
-        sb.Append(L.T("Click Claude: pet it · Click empty space: it walks there · Click a quota: refresh and show all",
-                      "Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotaya tıkla: yenile + hepsini göster"));
+        sb.Append(L.T("Click Claude: pet it · Click empty space: it walks there · Hover the quota: see all · Click it: refresh all",
+                      "Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile"));
         tip.SetToolTip(this, sb.ToString());
     }
 

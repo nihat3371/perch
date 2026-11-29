@@ -4,3 +4,4 @@ usage.json
 extras.json
 __pycache__/
 extras.tmp
+go.tmp
