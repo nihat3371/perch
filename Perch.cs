@@ -29,6 +29,44 @@ static class N
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
 }
 
+// Runs the quota readers on a separate, invisible desktop. claude/agy (or their updaters)
+// sometimes open console windows; on that desktop nothing can reach the user's screen.
+static class Hidden
+{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktop(string name, IntPtr dev, IntPtr mode, int flags, uint access, IntPtr sa);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref SI si, out PI pi);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFile(string n, uint access, uint share, ref SA sa, uint disp, uint flags, IntPtr t);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct SI { public int cb; public string Reserved, Desktop, Title; public int X, Y, XSize, YSize, XChars, YChars, Fill, Flags; public short Show, R2; public IntPtr R3, In, Out, Err; }
+    [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr Process, Thread; public int Pid, Tid; }
+    [StructLayout(LayoutKind.Sequential)] struct SA { public int Length; public IntPtr Sd; public bool Inherit; }
+    const string Desk = "PerchProbe";
+    static IntPtr desk;
+
+    public static void Run(string cmd, string cwd, string outFile, int timeoutMs)
+    {
+        if (desk == IntPtr.Zero) desk = CreateDesktop(Desk, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero); // kept open while Perch runs
+        var si = new SI { cb = Marshal.SizeOf(typeof(SI)), Desktop = desk != IntPtr.Zero ? Desk : null, Flags = 0x1, Show = 0 }; // SW_HIDE
+        IntPtr fh = IntPtr.Zero;
+        if (outFile != null)
+        {
+            var sa = new SA { Length = Marshal.SizeOf(typeof(SA)), Inherit = true };
+            fh = CreateFile(outFile, 0x40000000, 1, ref sa, 2, 0x80, IntPtr.Zero); // write, CREATE_ALWAYS
+            if (fh != new IntPtr(-1)) { si.Flags |= 0x100; si.Out = fh; si.Err = fh; } else fh = IntPtr.Zero;
+        }
+        PI pi;
+        bool ok = CreateProcess(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, fh != IntPtr.Zero, 0x08000000, IntPtr.Zero, cwd, ref si, out pi); // CREATE_NO_WINDOW
+        if (fh != IntPtr.Zero) CloseHandle(fh);
+        if (!ok) return;
+        if (WaitForSingleObject(pi.Process, (uint)timeoutMs) != 0) TerminateProcess(pi.Process, 1);
+        CloseHandle(pi.Process); CloseHandle(pi.Thread);
+    }
+}
+
 // UI language: US English by default, Turkish as an option (right-click menu or --lang tr)
 static class L
 {
@@ -273,9 +311,7 @@ class Perch : Form
         {
             try
             {
-                var psi = new ProcessStartInfo("python", "\"" + Path.Combine(Program.Dir, "usage.py") + "\"")
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, WorkingDirectory = Program.Dir };
-                using (var p = Process.Start(psi)) { p.StandardOutput.ReadToEnd(); p.WaitForExit(60000); }
+                Hidden.Run("python \"" + Path.Combine(Program.Dir, "usage.py") + "\"", Program.Dir, null, 60000);
             }
             catch { }
             try
@@ -313,10 +349,9 @@ class Perch : Form
         {
             try
             {
-                var psi = new ProcessStartInfo("python", "\"" + Gauge + "\" --json")
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Path.GetDirectoryName(Gauge) };
-                string o;
-                using (var p = Process.Start(psi)) { o = p.StandardOutput.ReadToEnd(); p.WaitForExit(90000); }
+                string tmp = Path.Combine(Program.Dir, "extras.tmp");
+                Hidden.Run("python \"" + Gauge + "\" --json", Path.GetDirectoryName(Gauge), tmp, 90000);
+                string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
                 if (o.TrimStart().StartsWith("{")) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
             }
             catch { }

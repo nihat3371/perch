@@ -3,3 +3,4 @@ state/
 usage.json
 extras.json
 __pycache__/
+extras.tmp
