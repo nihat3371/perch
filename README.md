@@ -1,0 +1,57 @@
+# Perch
+
+**A small pixel Claude that lives on the empty part of your Windows taskbar.**
+
+It shows what Claude Code is doing right now. While Claude thinks, it shows the spinner. While a tool runs, it runs around. When Claude needs your permission, it jumps. When the work is done, there is confetti. When nothing has happened for 3 minutes, it falls asleep. On the right it shows how much of your Claude quota is left for the 5-hour window and the week.
+
+![Perch in every state](docs/shot.png)
+
+## What it does
+
+- Reads Claude Code hook events, so every session counts: the terminal, the desktop app, the IDE plugins. If two sessions work at once, it shows `×2`.
+- When idle it keeps itself busy: walks around, drinks tea, reads a book, chases a butterfly, says something now and then. Its eyes follow your mouse.
+- Click it to pet it. Click an empty spot and it walks there. Click the quota card to refresh it.
+- When a quota drops, the card flashes and shows how much went (`−2`). When the 5-hour window resets, confetti.
+- Stars come out at night.
+- It hides while a full-screen app is in front, so it never sits on top of a video.
+- About 35 MB of RAM and around 1% of one CPU core. It slows down while asleep and stops drawing while hidden.
+
+The UI text is Turkish.
+
+## How the quota is read
+
+There is no public API for the subscription quota. `usage.py` opens `claude` in a hidden terminal, types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It runs every 5 minutes and takes about 4 seconds.
+
+If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../Gauge/gauge.py`), Perch also shows Gemini (Antigravity) and DeepSeek (OpenCode Go) quotas from it, every 10 minutes. Without Gauge you get only the Claude card.
+
+## Setup
+
+Needs Windows 10 or 11, the Claude Code CLI at `~/.local/bin/claude.exe`, and Python 3 with `pywinpty` (`pip install pywinpty`).
+
+1. Build it with `powershell -ExecutionPolicy Bypass -File build.ps1` (uses the C# compiler that ships with .NET Framework), or grab `Perch.exe` from the [latest release](../../releases/latest). Keep `usage.py` next to the exe.
+2. Run `claude` once in the folder above `perch` and trust it. `usage.py` starts Claude there, and the trust prompt would block it. Set `PERCH_CWD` to use another folder.
+3. Add the hooks to `~/.claude/settings.json`, with your own path:
+
+```json
+"hooks": {
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }],
+  "PreToolUse":       [{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }],
+  "PostToolUse":      [{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }],
+  "PermissionRequest":[{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }],
+  "Notification":     [{ "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }],
+  "Stop":             [{ "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }],
+  "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --hook", "timeout": 5 }] }]
+}
+```
+
+4. Run `Perch.exe`. Right click it for *Start with Windows*, a tea break, or *Quit*.
+
+## Notes
+
+- It sits just left of the tray and is 920 px wide. If your taskbar is full of app buttons, they will end up under it.
+- A vertical taskbar is not supported.
+- `Perch.exe --shot out.png` draws every state into one image without opening a window.
+
+## License
+
+MIT

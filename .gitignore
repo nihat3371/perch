@@ -1,0 +1,5 @@
+*.exe
+state/
+usage.json
+extras.json
+__pycache__/
