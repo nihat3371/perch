@@ -1,4 +1,4 @@
-# Perch
+﻿# Perch
 
 **A small pixel Claude that lives on the empty part of your Windows taskbar.**
 
@@ -11,7 +11,7 @@ It shows what Claude Code is doing right now. While Claude thinks, it shows the 
 - Reads Claude Code hook events, so every session counts: the terminal, the desktop app, the IDE plugins. If two sessions work at once, it shows `×2`.
 - When idle it keeps itself busy: walks around, drinks tea, reads a book, chases a butterfly, says something now and then. Its eyes follow your mouse.
 - Click it to pet it. Click an empty spot and it walks there. Hover the quota card to see all quotas, click it to refresh them.
-- When a quota changes, the card flashes and shows how much went or came back (`−2`, `+5`). When the 5-hour window resets, confetti.
+- The bars show what is left: full when the window is fresh, shrinking as you spend. A full bar shines, so you know it is time to put it to work. When a quota changes, the card flashes and shows how much went or came back (`−2`, `+5`). When the 5-hour window resets, confetti.
 - Stars come out at night.
 - It hides while a full-screen app is in front, so it never sits on top of a video.
 - About 35 MB of RAM and around 1% of one CPU core. It slows down while asleep and stops drawing while hidden.

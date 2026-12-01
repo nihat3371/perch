@@ -473,6 +473,8 @@ class Scene
                                                 : new[] { "Thinking", "Pondering", "Brewing", "Tinkering", "Designing", "Solving", "Computing", "Plotting" }; } }
     static string[] Idle { get { return L.Tr ? new[] { "Bugün ne yapıyoruz?", "Çay demledim", "Bir şey lazımsa buradayım", "Hmm…", "Kod yazalım mı?", "Biraz sıkıldım", "Mola iyidir", "Ekranın çok güzel", "Su içmeyi unutma" }
                                                : new[] { "What are we making today?", "I made tea", "I'm here if you need me", "Hmm…", "Shall we write some code?", "A little bored", "Breaks are good", "Nice screen", "Drink some water" }; } }
+    static string[] Full { get { return L.Tr ? new[] { "Kota fulle, hadi iş yapalım!", "Depo dolu, ne yapıyoruz?", "Bütün kota bizim, başlayalım mı?" }
+                                    : new[] { "Full tank, let's build!", "Quota's full, what are we making?", "All quota, no work? Let's go!" }; } }
     static string[] PetLines { get { return L.Tr ? new[] { "Hihi", "Mrr ♥", "Gıdıklanıyorum!", "Yine yap!", "♥" } : new[] { "Hehe", "Purr ♥", "That tickles!", "Again!", "♥" }; } }
     static readonly string Spin = "·✢✳✶✻✽✻✶✳✢";
     static readonly Color[] Conf = { Color.FromArgb(217, 119, 87), Color.FromArgb(250, 200, 70), Color.FromArgb(108, 191, 108), Color.FromArgb(110, 170, 240), Color.FromArgb(230, 120, 190) };
@@ -625,7 +627,7 @@ class Scene
                     Tx = Clamp(bfX - bfDir * 30 - SW / 2f, Lo, Hi); MoveTo(27 * dt);
                     if (bfX < -10 || bfX > Width - Panel) actUntil = T;
                 }
-                if (T > nextSay && say == null && Act != "stretch") { Say(Idle[rnd.Next(Idle.Length)], 3.5); nextSay = T + 50 + rnd.NextDouble() * 70; }
+                if (T > nextSay && say == null && Act != "stretch") { Say(Q != null && Q.SU == 0 && rnd.Next(2) == 0 ? Full[rnd.Next(Full.Length)] : Idle[rnd.Next(Idle.Length)], 3.5); nextSay = T + 50 + rnd.NextDouble() * 70; }
                 break;
         }
     }
@@ -927,12 +929,26 @@ class Scene
                 using (var bp = Round(bar, 2.5f))
                 {
                     g.FillPath(track, bp);
-                    if (used > 0)
+                    int left = 100 - used;
+                    if (used >= 0 && left > 0)
                     {
                         Color c = stale ? Color.Gray : used < 60 ? Color.FromArgb(108, 191, 108) : used < 85 ? Color.FromArgb(232, 172, 74) : Color.FromArgb(230, 104, 88);
                         var clip = g.Clip; g.SetClip(bp, CombineMode.Intersect);
                         using (var lg = new LinearGradientBrush(new RectangleF(bar.X - 1, bar.Y, bar.Width + 2, bar.Height), Mix(c, 40), c, LinearGradientMode.Horizontal))
-                            g.FillRectangle(lg, bar.X, bar.Y, bar.Width * Math.Min(100, used) / 100f, bar.Height);
+                            g.FillRectangle(lg, bar.X, bar.Y, bar.Width * Math.Min(100, left) / 100f, bar.Height);
+                        if (left >= 100 && !stale) // full tank: a shine sweeps across, nudging you to get to work
+                        {
+                            float ph = (float)((T * 0.45 + card * 0.3 + i * 0.15) % 1.0) * 1.6f - 0.3f;
+                            var sh = new RectangleF(bar.X + ph * bar.Width - 8, bar.Y, 16, bar.Height);
+                            using (var sb = new LinearGradientBrush(sh, Color.FromArgb(0, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Horizontal))
+                            {
+                                var cb = new ColorBlend(3);
+                                cb.Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(170, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) };
+                                cb.Positions = new[] { 0f, 0.5f, 1f };
+                                sb.InterpolationColors = cb;
+                                g.FillRectangle(sb, sh);
+                            }
+                        }
                         if (drop != null && T - drop.At < 1.2)
                             using (var fl = new SolidBrush(Color.FromArgb((int)(200 * (1 - (T - drop.At) / 1.2)), 255, 255, 255))) g.FillRectangle(fl, bar);
                         g.Clip = clip;
