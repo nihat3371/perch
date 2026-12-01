@@ -45,12 +45,24 @@ static class Hidden
     [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr Process, Thread; public int Pid, Tid; }
     [StructLayout(LayoutKind.Sequential)] struct SA { public int Length; public IntPtr Sd; public bool Inherit; }
     const string Desk = "PerchProbe";
+    static string py;
+    // A real python.exe from PATH that has pywinpty. The Microsoft Store alias (WindowsApps) cannot start on another desktop (0xc0000142).
+    public static string Py
+    {
+        get
+        {
+            if (py != null) return py;
+            foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+                try { string f = Path.Combine(d.Trim(), "python.exe"); if (d.Trim() != "" && d.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) < 0 && File.Exists(f) && Directory.Exists(Path.Combine(d.Trim(), @"Lib\site-packages\winpty"))) return py = "\"" + f + "\""; } catch { }
+            return py = "python"; // Store python only: run it on the normal desktop (still windowless)
+        }
+    }
     static IntPtr desk;
 
     public static void Run(string cmd, string cwd, string outFile, int timeoutMs)
     {
         if (desk == IntPtr.Zero) desk = CreateDesktop(Desk, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero); // kept open while Perch runs
-        var si = new SI { cb = Marshal.SizeOf(typeof(SI)), Desktop = desk != IntPtr.Zero ? Desk : null, Flags = 0x1, Show = 0 }; // SW_HIDE
+        var si = new SI { cb = Marshal.SizeOf(typeof(SI)), Desktop = desk != IntPtr.Zero && Py != "python" ? Desk : null, Flags = 0x1, Show = 0 }; // SW_HIDE
         IntPtr fh = IntPtr.Zero;
         if (outFile != null)
         {
@@ -318,7 +330,7 @@ class Perch : Form
         {
             try
             {
-                Hidden.Run("python \"" + Path.Combine(Program.Dir, "usage.py") + "\"", Program.Dir, null, 60000);
+                Hidden.Run(Hidden.Py + " \"" + Path.Combine(Program.Dir, "usage.py") + "\"", Program.Dir, null, 60000);
             }
             catch { }
             try
@@ -374,7 +386,7 @@ class Perch : Form
         try
         {
             string tmp = Path.Combine(Program.Dir, "go.tmp");
-            Hidden.Run("python \"" + Gauge + "\" --go", Path.GetDirectoryName(Gauge), tmp, 15000);
+            Hidden.Run(Hidden.Py + " \"" + Gauge + "\" --go", Path.GetDirectoryName(Gauge), tmp, 15000);
             string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
             if (o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
         }
@@ -390,7 +402,7 @@ class Perch : Form
             try
             {
                 string tmp = Path.Combine(Program.Dir, "extras.tmp");
-                Hidden.Run("python \"" + Gauge + "\" --json", Path.GetDirectoryName(Gauge), tmp, 90000);
+                Hidden.Run(Hidden.Py + " \"" + Gauge + "\" --json", Path.GetDirectoryName(Gauge), tmp, 90000);
                 string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
                 if (o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
             }

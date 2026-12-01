@@ -26,7 +26,7 @@ If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../
 
 ## Setup
 
-Needs Windows 10 or 11, the Claude Code CLI at `~/.local/bin/claude.exe`, and Python 3 with `pywinpty` (`pip install pywinpty`).
+Needs Windows 10 or 11, the Claude Code CLI at `~/.local/bin/claude.exe`, and Python 3 with `pywinpty` 2.x (`pip install "pywinpty<3"`; 3.x breaks the `/usage` read). Use a python.org install if you can: Perch runs the readers on a hidden desktop, and the Microsoft Store Python cannot start there, so with only Store Python they run on your normal desktop instead (still windowless).
 
 1. Build it with `powershell -ExecutionPolicy Bypass -File build.ps1` (uses the C# compiler that ships with .NET Framework), or grab `Perch.exe` from the [latest release](../../releases/latest). Keep `usage.py` next to the exe.
 2. Run `claude` once in the folder above `perch` and trust it. `usage.py` starts Claude there, and the trust prompt would block it. Set `PERCH_CWD` to use another folder.
