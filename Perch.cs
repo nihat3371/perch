@@ -463,7 +463,7 @@ class Scene
 {
     public const int S = 3, SW = 14 * S;
     // Claude's card always shows; Gemini/DeepSeek slide out only when their numbers change
-    public int Panel { get { float n = 0; for (int i = 0; i < 2; i++) if (Extra[i] != null) n += Ease(vis[i]); return (int)(160 + n * 148); } }
+    public int Panel { get { float n = 0; for (int i = 0; i < 2; i++) if (Extra[i] != null) n += Ease(vis[i]); return (int)(202 + n * 190); } }
     readonly double[] extraUntil = new double[2];
     readonly float[] vis = new float[2];
     static float Ease(float v) { return v * v * (3 - 2 * v); }
@@ -886,7 +886,7 @@ class Scene
     void DrawQuota(Graphics g, Color bg)
     {
         drops.RemoveAll(d => T - d.At > 6);
-        float cw = 142, gap = 6, x = Width - 4 - cw;
+        float cw = 184, gap = 6, x = Width - 4 - cw;
         DrawCard(g, bg, 0, Q, new RectangleF(x, 4, cw, Height - 8), Refreshing);
         for (int i = 0; i < 2; i++)
         {
@@ -954,6 +954,8 @@ class Scene
                         g.Clip = clip;
                     }
                 }
+                string cd = q == null ? "" : Quota.Left(i == 0 ? q.SR : q.WR); // live time until this window resets
+                if (cd != "" && (drop == null || T - drop.At >= 3.5)) g.DrawString(cd, df, dim, bar.Right + 6, y, mid);
                 string s = used < 0 ? (busy && q == null ? "…" : "—") : L.Pct(100 - used);
                 Brush pb = stale ? dim : fg;
                 SolidBrush red = null;
@@ -1057,6 +1059,23 @@ class Quota
         };
         q.SR = fmt(sr, false); q.WR = fmt(wr, true);
         return q;
+    }
+
+    // "23:10" or "8 Dec 01:00" (local time) -> "2h 15m" / "3d 4h"
+    public static string Left(string reset)
+    {
+        DateTime t;
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        var now = DateTime.Now;
+        if (DateTime.TryParseExact(reset, "H:mm", ci, System.Globalization.DateTimeStyles.None, out t)) { if (t < now) t = t.AddDays(1); }
+        else if (DateTime.TryParseExact(reset, "d MMM H:mm", ci, System.Globalization.DateTimeStyles.None, out t)) { if (t < now.AddDays(-1)) t = t.AddYears(1); }
+        else return "";
+        var d = t - now;
+        if (d.TotalMinutes < 1) return L.T("now", "şimdi");
+        string D = L.T("d", "g"), H = L.T("h", "s"), M = L.T("m", "d");
+        if (d.TotalDays >= 1) return (int)d.TotalDays + D + (d.Hours > 0 ? " " + d.Hours + H : "");
+        if (d.TotalHours >= 1) return (int)d.TotalHours + H + " " + d.Minutes + M;
+        return d.Minutes + M;
     }
 
     public static Quota Load()
