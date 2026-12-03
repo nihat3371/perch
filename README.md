@@ -20,16 +20,16 @@ The UI is in English. Turkish is under right click → *Language*, or run `Perch
 
 ## How the quota is read
 
-There is no public API for the subscription quota. `usage.py` opens `claude` in a hidden terminal, types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It takes about 4 seconds, and Perch only does it when the numbers can have changed: every 5 minutes while Claude Code is working, right after a reply, when a window resets, and once an hour as a fallback (for use on other devices).
+There is no public API for the subscription quota. Perch opens `claude` in a hidden terminal (Windows' own ConPTY, on an invisible desktop), types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It takes about 4 seconds, and Perch only does it when the numbers can have changed: every 5 minutes while Claude Code is working, right after a reply, when a window resets, and once an hour as a fallback (for use on other devices).
 
-If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../Gauge/gauge.py`), Perch also reads Gemini (Antigravity) and DeepSeek (OpenCode Go) quotas from it, every 10 minutes while agy or OpenCode is running, when a window resets, and once an hour otherwise. The Claude card always shows. The other two slide out from behind it for 25 seconds when their numbers go up or down, and whenever you hover the Claude card. Hovering refreshes only what can be read instantly (DeepSeek, from a local database). Clicking the card refreshes all three. Without Gauge you get only the Claude card.
+If you use them, Perch also reads Gemini quota from Antigravity (`agy` → `/usage`, the same way) and DeepSeek spend from OpenCode Go's local database (`opencode.db`, read-only, against the plan's $12 per 5 hours and $30 per week). It does so every 10 minutes while agy or OpenCode is running, when a window resets, and once an hour otherwise. The Claude card always shows. The other two slide out from behind it for 25 seconds when their numbers go up or down, and whenever you hover the Claude card. Hovering refreshes only what can be read instantly (DeepSeek, from a local database). Clicking the card refreshes all three. Without agy or OpenCode you get only the Claude card.
 
 ## Setup
 
-Needs Windows 10 or 11, the Claude Code CLI at `~/.local/bin/claude.exe`, and Python 3 with `pywinpty` 2.x (`pip install "pywinpty<3"`; 3.x breaks the `/usage` read). Use a python.org install if you can: Perch runs the readers on a hidden desktop, and the Microsoft Store Python cannot start there, so with only Store Python they run on your normal desktop instead (still windowless).
+Needs Windows 10 (1809 or later) or 11 and the Claude Code CLI at `~/.local/bin/claude.exe`. Nothing else: no Python, no runtime to install.
 
-1. Build it with `powershell -ExecutionPolicy Bypass -File build.ps1` (uses the C# compiler that ships with .NET Framework), or grab `Perch.exe` from the [latest release](../../releases/latest). Keep `usage.py` next to the exe.
-2. Run `claude` once in the folder above `perch` and trust it. `usage.py` starts Claude there, and the trust prompt would block it. Set `PERCH_CWD` to use another folder.
+1. Build it with `powershell -ExecutionPolicy Bypass -File build.ps1` (uses the C# compiler that ships with .NET Framework), or grab `Perch.exe` from the [latest release](../../releases/latest).
+2. Run `claude` once in the folder above `perch` and trust it. Perch starts Claude there, and the trust prompt would block it. Set `PERCH_CWD` to use another folder.
 3. Add the hooks to `~/.claude/settings.json`, with your own path:
 
 ```json
@@ -51,6 +51,7 @@ Needs Windows 10 or 11, the Claude Code CLI at `~/.local/bin/claude.exe`, and Py
 - It sits just left of the tray and is 920 px wide (the quota cards take 202 px, 582 px with all three out). Everything except Claude and the cards is see-through and click-through, so the taskbar shows behind it and app buttons under it still work.
 - A vertical taskbar is not supported. With an auto-hiding taskbar, Perch hides along with it.
 - `Perch.exe --shot out.png` draws every state into one image without opening a window.
+- `Perch.exe --probe claude|agy|go out.json` runs one quota reader and writes what it found.
 
 ## License
 

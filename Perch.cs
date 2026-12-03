@@ -9,11 +9,13 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -33,53 +35,731 @@ static class N
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
 }
 
-// Runs the quota readers on a separate, invisible desktop. claude/agy (or their updaters)
-// sometimes open console windows; on that desktop nothing can reach the user's screen.
-static class Hidden
+// ConPTY helper: spawns console apps (claude, agy) attached to a headless pseudo console.
+class Pty : IDisposable
 {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktop(string name, IntPtr dev, IntPtr mode, int flags, uint access, IntPtr sa);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref SI si, out PI pi);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFile(string n, uint access, uint share, ref SA sa, uint disp, uint flags, IntPtr t);
-    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
-    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct SI { public int cb; public string Reserved, Desktop, Title; public int X, Y, XSize, YSize, XChars, YChars, Fill, Flags; public short Show, R2; public IntPtr R3, In, Out, Err; }
-    [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr Process, Thread; public int Pid, Tid; }
-    [StructLayout(LayoutKind.Sequential)] struct SA { public int Length; public IntPtr Sd; public bool Inherit; }
-    const string Desk = "PerchProbe";
-    static string py;
-    // A real python.exe from PATH that has pywinpty. The Microsoft Store alias (WindowsApps) cannot start on another desktop (0xc0000142).
-    public static string Py
+    [StructLayout(LayoutKind.Sequential)] struct COORD { public short X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct STARTUPINFO
     {
-        get
+        public int cb;
+        public IntPtr lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct STARTUPINFOEX
+    {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CreatePipe(out IntPtr hRead, out IntPtr hWrite, IntPtr lpAttrs, uint nSize);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern void ClosePseudoConsole(IntPtr hPC);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CancelIoEx(IntPtr hFile, IntPtr lpOverlapped);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr hObject);
+
+    const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = new IntPtr(0x00020016);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktop(string name, IntPtr dev, IntPtr mode, int flags, uint access, IntPtr sa);
+    static IntPtr desk; // kept open while Perch runs
+    IntPtr hPC, inWrite, outRead, hProc, hThread;
+    readonly object sbLock = new object();
+    readonly object killLock = new object();
+    readonly StringBuilder sb = new StringBuilder();
+    Thread reader;
+    bool killed;
+
+    public string Text { get { lock (sbLock) return sb.ToString(); } }
+    public void Clear() { lock (sbLock) sb.Length = 0; }
+
+    public static Pty Start(string exe, string args, string cwd, IDictionary<string, string> extraEnv, int cols, int rows)
+    {
+        var pty = new Pty();
+        IntPtr inRead = IntPtr.Zero, outWrite = IntPtr.Zero, attrList = IntPtr.Zero, envPtr = IntPtr.Zero;
+        bool attrInit = false; IntPtr deskName = IntPtr.Zero;
+        try
         {
-            if (py != null) return py;
-            foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
-                try { string f = Path.Combine(d.Trim(), "python.exe"); if (d.Trim() != "" && d.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) < 0 && File.Exists(f) && Directory.Exists(Path.Combine(d.Trim(), @"Lib\site-packages\winpty"))) return py = "\"" + f + "\""; } catch { }
-            return py = "python"; // Store python only: run it on the normal desktop (still windowless)
+            if (!CreatePipe(out inRead, out pty.inWrite, IntPtr.Zero, 0))
+                throw new InvalidOperationException("CreatePipe(in) failed: " + Marshal.GetLastWin32Error());
+            if (!CreatePipe(out pty.outRead, out outWrite, IntPtr.Zero, 0))
+                throw new InvalidOperationException("CreatePipe(out) failed: " + Marshal.GetLastWin32Error());
+
+            var size = new COORD { X = (short)cols, Y = (short)rows };
+            int hr = CreatePseudoConsole(size, inRead, outWrite, 0, out pty.hPC);
+            if (hr != 0)
+                throw new InvalidOperationException("CreatePseudoConsole failed: 0x" + hr.ToString("X8", CultureInfo.InvariantCulture));
+
+            // ConPTY now owns duplicates of the child-side pipe ends; close ours so EOF fires when hPC closes.
+            CloseHandle(inRead); inRead = IntPtr.Zero;
+            CloseHandle(outWrite); outWrite = IntPtr.Zero;
+
+            IntPtr attrSize = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+            attrList = Marshal.AllocHGlobal(attrSize);
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize))
+                throw new InvalidOperationException("InitializeProcThreadAttributeList failed: " + Marshal.GetLastWin32Error());
+            attrInit = true;
+            if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pty.hPC, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+                throw new InvalidOperationException("UpdateProcThreadAttribute failed: " + Marshal.GetLastWin32Error());
+
+            var si = new STARTUPINFOEX();
+            si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            // belt and braces: if claude/agy (or an updater) ever opens a console of its own, it lands on an invisible desktop
+            if (desk == IntPtr.Zero) desk = CreateDesktop("PerchProbe", IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+            if (desk != IntPtr.Zero) { deskName = Marshal.StringToHGlobalUni("PerchProbe"); si.StartupInfo.lpDesktop = deskName; }
+            si.lpAttributeList = attrList;
+
+            envPtr = BuildEnvBlock(extraEnv);
+            string cmd = "\"" + exe + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args);
+            PROCESS_INFORMATION pi;
+            if (!CreateProcess(exe, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, envPtr, cwd, ref si, out pi))
+                throw new InvalidOperationException("CreateProcess failed: " + Marshal.GetLastWin32Error());
+
+            pty.hProc = pi.hProcess;
+            pty.hThread = pi.hThread;
+            pty.reader = new Thread(pty.DrainLoop) { IsBackground = true };
+            pty.reader.Start();
+            return pty;
+        }
+        catch
+        {
+            if (inRead != IntPtr.Zero) CloseHandle(inRead);
+            if (outWrite != IntPtr.Zero) CloseHandle(outWrite);
+            pty.Kill();
+            throw;
+        }
+        finally
+        {
+            if (attrInit) DeleteProcThreadAttributeList(attrList);
+            if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+            if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+            if (deskName != IntPtr.Zero) Marshal.FreeHGlobal(deskName);
         }
     }
-    static IntPtr desk;
 
-    public static void Run(string cmd, string cwd, string outFile, int timeoutMs)
+    static IntPtr BuildEnvBlock(IDictionary<string, string> extraEnv)
     {
-        if (desk == IntPtr.Zero) desk = CreateDesktop(Desk, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero); // kept open while Perch runs
-        var si = new SI { cb = Marshal.SizeOf(typeof(SI)), Desktop = desk != IntPtr.Zero && Py != "python" ? Desk : null, Flags = 0x1, Show = 0 }; // SW_HIDE
-        IntPtr fh = IntPtr.Zero;
-        if (outFile != null)
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
         {
-            var sa = new SA { Length = Marshal.SizeOf(typeof(SA)), Inherit = true };
-            fh = CreateFile(outFile, 0x40000000, 1, ref sa, 2, 0x80, IntPtr.Zero); // write, CREATE_ALWAYS
-            if (fh != new IntPtr(-1)) { si.Flags |= 0x100; si.Out = fh; si.Err = fh; } else fh = IntPtr.Zero;
+            string k = de.Key as string;
+            if (!string.IsNullOrEmpty(k)) map[k] = de.Value as string ?? "";
         }
-        PI pi;
-        bool ok = CreateProcess(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, fh != IntPtr.Zero, 0x08000000, IntPtr.Zero, cwd, ref si, out pi); // CREATE_NO_WINDOW
-        if (fh != IntPtr.Zero) CloseHandle(fh);
-        if (!ok) return;
-        if (WaitForSingleObject(pi.Process, (uint)timeoutMs) != 0) TerminateProcess(pi.Process, 1);
-        CloseHandle(pi.Process); CloseHandle(pi.Thread);
+        if (extraEnv != null)
+            foreach (var kv in extraEnv)
+                if (!string.IsNullOrEmpty(kv.Key)) map[kv.Key] = kv.Value ?? "";
+        var keys = new List<string>(map.Keys);
+        keys.Sort(StringComparer.OrdinalIgnoreCase);
+        var b = new StringBuilder();
+        for (int i = 0; i < keys.Count; i++) b.Append(keys[i]).Append('=').Append(map[keys[i]]).Append('\0');
+        b.Append('\0');
+        char[] chars = b.ToString().ToCharArray();
+        IntPtr ptr = Marshal.AllocHGlobal(chars.Length * 2);
+        Marshal.Copy(chars, 0, ptr, chars.Length);
+        return ptr;
+    }
+
+    void DrainLoop()
+    {
+        byte[] buf = new byte[8192];
+        char[] chars = new char[8192];
+        Decoder dec = Encoding.UTF8.GetDecoder();
+        while (true)
+        {
+            IntPtr h = outRead;
+            if (h == IntPtr.Zero) break;
+            uint read;
+            if (!ReadFile(h, buf, (uint)buf.Length, out read, IntPtr.Zero) || read == 0) break;
+            int n = dec.GetChars(buf, 0, (int)read, chars, 0, false);
+            if (n > 0) lock (sbLock) sb.Append(chars, 0, n);
+        }
+    }
+
+    public void Write(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return;
+        IntPtr h = inWrite;
+        if (h == IntPtr.Zero || killed) return;
+        byte[] data = Encoding.UTF8.GetBytes(s);
+        int off = 0;
+        while (off < data.Length)
+        {
+            byte[] chunk = off == 0 ? data : Slice(data, off);
+            uint written;
+            if (!WriteFile(h, chunk, (uint)chunk.Length, out written, IntPtr.Zero) || written == 0) break;
+            off += (int)written;
+        }
+    }
+
+    static byte[] Slice(byte[] src, int off)
+    {
+        byte[] dst = new byte[src.Length - off];
+        Buffer.BlockCopy(src, off, dst, 0, dst.Length);
+        return dst;
+    }
+
+    public void Kill()
+    {
+        lock (killLock)
+        {
+            if (killed) return;
+            killed = true;
+            if (hProc != IntPtr.Zero) { try { TerminateProcess(hProc, 1); } catch { } }
+            if (hPC != IntPtr.Zero) { try { ClosePseudoConsole(hPC); } catch { } hPC = IntPtr.Zero; }
+            if (inWrite != IntPtr.Zero) { CloseHandle(inWrite); inWrite = IntPtr.Zero; }
+            if (reader != null && reader.IsAlive)
+            {
+                if (!reader.Join(500) && outRead != IntPtr.Zero)
+                {
+                    try { CancelIoEx(outRead, IntPtr.Zero); } catch { }
+                    reader.Join(200);
+                }
+            }
+            if (outRead != IntPtr.Zero) { CloseHandle(outRead); outRead = IntPtr.Zero; }
+            if (hProc != IntPtr.Zero) { CloseHandle(hProc); hProc = IntPtr.Zero; }
+            if (hThread != IntPtr.Zero) { CloseHandle(hThread); hThread = IntPtr.Zero; }
+        }
+    }
+
+    public void Dispose() { Kill(); }
+}
+
+// Native quota readers: Claude (ConPTY), Antigravity agy (ConPTY), OpenCode Go (winsqlite3).
+static class Readers
+{
+    static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+    static readonly Regex ClaudeAnsi = new Regex(@"\x1b\[[0-9;?<>=]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[=>]", RegexOptions.Compiled);
+    static readonly Regex AgyAnsi = new Regex(@"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[=>78]", RegexOptions.Compiled);
+    static readonly string[] Months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".Split(' ');
+
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_open_v2(byte[] filename, out IntPtr ppDb, int flags, IntPtr zVfs);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_busy_timeout(IntPtr db, int ms);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_prepare_v2(IntPtr db, byte[] zSql, int nByte, out IntPtr ppStmt, IntPtr pzTail);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_step(IntPtr stmt);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern IntPtr sqlite3_column_text(IntPtr stmt, int iCol);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_column_bytes(IntPtr stmt, int iCol);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern long sqlite3_column_int64(IntPtr stmt, int iCol);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_finalize(IntPtr stmt);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern int sqlite3_close(IntPtr db);
+    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.StdCall)] static extern IntPtr sqlite3_errmsg(IntPtr db);
+
+    const int SQLITE_OK = 0, SQLITE_BUSY = 5, SQLITE_LOCKED = 6, SQLITE_ROW = 100, SQLITE_DONE = 101;
+    const int SQLITE_OPEN_READONLY = 1, SQLITE_OPEN_URI = 0x40;
+
+    static double NowUnix() { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0; }
+    static string UserProfile() { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
+    static JavaScriptSerializer NewSerializer() { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }; }
+
+    public static string AgyPath()
+    {
+        string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (string.IsNullOrEmpty(local)) local = Path.Combine(UserProfile(), @"AppData\Local");
+        return Path.Combine(local, @"agy\bin\agy.exe");
+    }
+
+    public static string[] DbPaths()
+    {
+        string home = UserProfile();
+        return new[] {
+            Path.Combine(home, @".opencode-cli\opencode\opencode.db"),
+            Path.Combine(home, @".local\share\opencode\opencode.db")
+        };
+    }
+
+    public static bool HasAgy() { return File.Exists(AgyPath()); }
+    public static bool HasGo() { foreach (var p in DbPaths()) if (File.Exists(p)) return true; return false; }
+    public static bool HasExtras() { return HasAgy() || HasGo(); }
+
+    // ---- Claude reader (port of usage.py) ----
+    static string Clock(string t)
+    {
+        string s = (t ?? "").Trim();
+        var m = Regex.Match(s, @"^(\d{1,2})(?::(\d\d))?\s*(am|pm)");
+        if (!m.Success) return s;
+        int h = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) % 12;
+        int mi = m.Groups[2].Success ? int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) : 0;
+        if (m.Groups[3].Value == "pm") h += 12;
+        return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", h, mi);
+    }
+
+    static string Nice(string reset)
+    {
+        string s = (reset ?? "").Trim();
+        var m = Regex.Match(s, @"^([A-Z][a-z]{2}) (\d+), (.+)");
+        if (m.Success && Array.IndexOf(Months, m.Groups[1].Value) >= 0)
+            return m.Groups[2].Value + " " + m.Groups[1].Value + " " + Clock(m.Groups[3].Value);
+        return Clock(s);
+    }
+
+    class ClaudeBlock { public int Used; public string Reset; }
+
+    static ClaudeBlock ParseClaudeBlock(string text, string title)
+    {
+        int i = text.LastIndexOf(title, StringComparison.Ordinal);
+        if (i < 0) return null;
+        string part = text.Substring(i, Math.Min(400, text.Length - i));
+        var p = Regex.Match(part, @"(\d+)% used");
+        if (!p.Success) return null;
+        var r = Regex.Match(part, @"Resets ([^(\r\n]+?)\s*\(");
+        return new ClaudeBlock
+        {
+            Used = int.Parse(p.Groups[1].Value, CultureInfo.InvariantCulture),
+            Reset = r.Success ? Nice(r.Groups[1].Value) : ""
+        };
+    }
+
+    public static string ReadClaude()
+    {
+        string exe = Path.Combine(UserProfile(), @".local\bin\claude.exe");
+        if (!File.Exists(exe)) return null;
+        string cwd = Environment.GetEnvironmentVariable("PERCH_CWD");
+        if (string.IsNullOrEmpty(cwd)) cwd = Path.GetDirectoryName(Program.Dir.TrimEnd('\\', '/'));
+        var env = new Dictionary<string, string> { { "PERCH_PROBE", "1" }, { "CLAUDE_CODE_CHILD_SESSION", "1" } };
+        var sw = Stopwatch.StartNew();
+        using (var pty = Pty.Start(exe, "", cwd, env, 140, 50))
+        {
+            while (sw.Elapsed.TotalSeconds < 25)
+            {
+                Thread.Sleep(250);
+                string j = ClaudeAnsi.Replace(pty.Text, "");
+                string tail = j.Length > 400 ? j.Substring(j.Length - 400) : j;
+                if (tail.IndexOf("Esc to", StringComparison.Ordinal) >= 0)
+                {
+                    pty.Write("\x1b");
+                    pty.Clear();
+                    Thread.Sleep(1000);
+                }
+                if (ClaudeAnsi.Replace(pty.Text, "").IndexOf("shift+tab", StringComparison.Ordinal) >= 0)
+                    break;
+            }
+            Thread.Sleep(1000);
+            string cmd = "/usage";
+            for (int k = 0; k < cmd.Length; k++) { pty.Write(cmd[k].ToString()); Thread.Sleep(50); }
+            Thread.Sleep(600);
+            pty.Write("\r");
+            var js = NewSerializer();
+            while (sw.Elapsed.TotalSeconds < 40)
+            {
+                Thread.Sleep(500);
+                string t = ClaudeAnsi.Replace(pty.Text, "");
+                var s = ParseClaudeBlock(t, "Current session");
+                var w = ParseClaudeBlock(t, "Current week (all models)");
+                if (s != null && w != null)
+                {
+                    long at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    return string.Format(CultureInfo.InvariantCulture,
+                        "{{\"session\": {{\"used\": {0}, \"reset\": {1}}}, \"week\": {{\"used\": {2}, \"reset\": {3}}}, \"at\": {4}}}",
+                        s.Used, js.Serialize(s.Reset), w.Used, js.Serialize(w.Reset), at);
+                }
+            }
+        }
+        return null;
+    }
+
+    // ---- agy reader (port of gauge.py collect_agy + parse_agy) ----
+    static double? ParseDuration(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        double total = 0; bool found = false;
+        string[] parts = { "d", "h", "m" };
+        double[] secs = { 86400, 3600, 60 };
+        for (int i = 0; i < 3; i++)
+        {
+            var m = Regex.Match(text, @"(\d+)\s*" + parts[i] + @"\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (m.Success)
+            {
+                total += double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) * secs[i];
+                found = true;
+            }
+        }
+        return found ? (double?)total : null;
+    }
+
+    static Dictionary<string, object> ParseAgyBlock(string section, string label, double now)
+    {
+        var m = Regex.Match(section, Regex.Escape(label) + @"(.*?)(?=(?:Weekly|Five Hour) Limit Remaining|$)", RegexOptions.Singleline);
+        string blk = m.Success ? m.Groups[1].Value : "";
+        var pm = Regex.Match(blk, @"(\d+(?:\.\d+)?)\s*%");
+        var rm = Regex.Match(blk, @"Refreshes in\s*([^\n]*)");
+        double? secs = rm.Success ? ParseDuration(rm.Groups[1].Value) : null;
+        return new Dictionary<string, object>
+        {
+            { "percent", pm.Success ? (object)double.Parse(pm.Groups[1].Value, CultureInfo.InvariantCulture) : null },
+            { "resets_at", secs.HasValue ? (object)(now + secs.Value) : null }
+        };
+    }
+
+    static List<Dictionary<string, object>> ParseAgy(string text, double now)
+    {
+        text = text.Replace("\r\n", "\n").Replace("\r", "\n");
+        string[] lines = text.Split('\n');
+        var headers = new List<KeyValuePair<int, string>>();
+        for (int idx = 0; idx < lines.Length; idx++)
+        {
+            var m = Regex.Match(lines[idx].Trim(), @"([A-Z][A-Z0-9 &/'.\-]{2,}MODELS)\s*$");
+            if (m.Success) headers.Add(new KeyValuePair<int, string>(idx, m.Groups[1].Value.Trim()));
+        }
+        var order = new List<string>();
+        var found = new Dictionary<string, Dictionary<string, object>>();
+        for (int n = 0; n < headers.Count; n++)
+        {
+            int start = headers[n].Key + 1;
+            int end = n + 1 < headers.Count ? headers[n + 1].Key : lines.Length;
+            string name = headers[n].Value;
+            string section = start < end ? string.Join("\n", lines, start, end - start) : "";
+            if (!found.ContainsKey(name)) order.Add(name);
+            found[name] = new Dictionary<string, object>
+            {
+                { "group", name },
+                { "weekly", ParseAgyBlock(section, "Weekly Limit Remaining", now) },
+                { "five_hour", ParseAgyBlock(section, "Five Hour Limit Remaining", now) }
+            };
+        }
+        var result = new List<Dictionary<string, object>>();
+        for (int i = 0; i < order.Count; i++) result.Add(found[order[i]]);
+        return result;
+    }
+
+    static bool HasAgyResets(List<Dictionary<string, object>> groups)
+    {
+        if (groups.Count < 2) return false;
+        for (int i = 0; i < 2; i++)
+        {
+            var fh = groups[i]["five_hour"] as Dictionary<string, object>;
+            if (fh == null || fh["resets_at"] == null) return false;
+        }
+        return true;
+    }
+
+    public static Dictionary<string, object> ReadAgyBlock(double timeout = 25.0)
+    {
+        string exe = AgyPath();
+        if (!File.Exists(exe))
+            return new Dictionary<string, object> { { "ok", false }, { "groups", new object[0] }, { "error", "agy_missing" } };
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            using (var pty = Pty.Start(exe, "", UserProfile(), null, 160, 50))
+            {
+                while (sw.Elapsed.TotalSeconds < 12)
+                {
+                    string joined = AgyAnsi.Replace(pty.Text, "");
+                    if (joined.IndexOf("shortcuts", StringComparison.Ordinal) >= 0 || joined.IndexOf(">", StringComparison.Ordinal) >= 0)
+                        break;
+                    Thread.Sleep(100);
+                }
+                string cmd = "/usage";
+                for (int k = 0; k < cmd.Length; k++) { pty.Write(cmd[k].ToString()); Thread.Sleep(50); }
+                pty.Write("\r");
+                var groups = ParseAgy(AgyAnsi.Replace(pty.Text, ""), NowUnix());
+                while (sw.Elapsed.TotalSeconds < timeout)
+                {
+                    groups = ParseAgy(AgyAnsi.Replace(pty.Text, ""), NowUnix());
+                    if (HasAgyResets(groups)) break;
+                    Thread.Sleep(250);
+                }
+                if (groups.Count == 0)
+                    return new Dictionary<string, object> { { "ok", false }, { "groups", new object[0] }, { "error", "timeout" } };
+                return new Dictionary<string, object> { { "ok", true }, { "groups", groups }, { "error", null } };
+            }
+        }
+        catch (Exception ex)
+        {
+            return new Dictionary<string, object> { { "ok", false }, { "groups", new object[0] }, { "error", ex.Message } };
+        }
+    }
+
+    // ---- OpenCode Go reader (port of gauge.py _read_go_db + go_usage) ----
+    class GoRow { public string Id; public double Cost; public double Time; }
+
+    static byte[] Utf8Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
+
+    static string ColText(IntPtr stmt, int col)
+    {
+        IntPtr p = sqlite3_column_text(stmt, col);
+        if (p == IntPtr.Zero) return null;
+        int len = sqlite3_column_bytes(stmt, col);
+        if (len <= 0) return "";
+        byte[] buf = new byte[len];
+        Marshal.Copy(p, buf, 0, len);
+        return Encoding.UTF8.GetString(buf);
+    }
+
+    static string SqliteErr(IntPtr db, int rc)
+    {
+        if (db != IntPtr.Zero)
+        {
+            IntPtr p = sqlite3_errmsg(db);
+            if (p != IntPtr.Zero)
+            {
+                int len = 0;
+                while (Marshal.ReadByte(p, len) != 0 && len < 1024) len++;
+                if (len > 0)
+                {
+                    byte[] buf = new byte[len];
+                    Marshal.Copy(p, buf, 0, len);
+                    return Encoding.UTF8.GetString(buf);
+                }
+            }
+        }
+        return "sqlite error " + rc;
+    }
+
+    static bool IsLocked(int rc, string msg)
+    {
+        return rc == SQLITE_BUSY || rc == SQLITE_LOCKED ||
+            (msg != null && msg.IndexOf("locked", StringComparison.OrdinalIgnoreCase) >= 0);
+    }
+
+    static List<GoRow> ReadGoDb(string path)
+    {
+        string uri = "file:" + path.Replace('\\', '/').Replace("%", "%25").Replace("?", "%3F").Replace("#", "%23") + "?mode=ro";
+        var js = NewSerializer();
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            IntPtr db = IntPtr.Zero, stmt = IntPtr.Zero;
+            try
+            {
+                int rc = sqlite3_open_v2(Utf8Z(uri), out db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, IntPtr.Zero);
+                if (rc != SQLITE_OK)
+                {
+                    string err = SqliteErr(db, rc);
+                    if (IsLocked(rc, err) && attempt < 2) { Thread.Sleep(500); continue; }
+                    throw new InvalidOperationException(err);
+                }
+                sqlite3_busy_timeout(db, 2000);
+
+                rc = sqlite3_prepare_v2(db, Utf8Z("select 1 from sqlite_master where type='table' and name='message'"), -1, out stmt, IntPtr.Zero);
+                if (rc != SQLITE_OK)
+                {
+                    string err = SqliteErr(db, rc);
+                    if (IsLocked(rc, err) && attempt < 2) { Thread.Sleep(500); continue; }
+                    throw new InvalidOperationException(err);
+                }
+                rc = sqlite3_step(stmt);
+                sqlite3_finalize(stmt); stmt = IntPtr.Zero;
+                if (rc == SQLITE_DONE) return new List<GoRow>();
+                if (rc != SQLITE_ROW)
+                {
+                    string err = SqliteErr(db, rc);
+                    if (IsLocked(rc, err) && attempt < 2) { Thread.Sleep(500); continue; }
+                    throw new InvalidOperationException(err);
+                }
+
+                // fast path: let SQLite pick the fields out of the JSON (~1 s instead of ~5 s); old builds without JSON1 fall back
+                rc = sqlite3_prepare_v2(db, Utf8Z("select id, json_extract(data,'$.cost'), json_extract(data,'$.time.created') from message " +
+                    "where json_extract(data,'$.providerID')='opencode-go' and json_extract(data,'$.cost') is not null and json_extract(data,'$.time.created') is not null"), -1, out stmt, IntPtr.Zero);
+                if (rc == SQLITE_OK)
+                {
+                    var fast = new List<GoRow>();
+                    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+                    {
+                        double cost, created;
+                        if (!double.TryParse(ColText(stmt, 1), NumberStyles.Float, CultureInfo.InvariantCulture, out cost)) continue;
+                        if (!double.TryParse(ColText(stmt, 2), NumberStyles.Float, CultureInfo.InvariantCulture, out created)) continue;
+                        if (created > 1e11) created /= 1000.0;
+                        fast.Add(new GoRow { Id = ColText(stmt, 0), Cost = cost, Time = created });
+                    }
+                    if (rc == SQLITE_DONE) return fast;
+                    string ferr = SqliteErr(db, rc);
+                    if (IsLocked(rc, ferr) && attempt < 2) { Thread.Sleep(500); continue; }
+                    throw new InvalidOperationException(ferr);
+                }
+                sqlite3_finalize(stmt); stmt = IntPtr.Zero;
+                rc = sqlite3_prepare_v2(db, Utf8Z("select id, data from message"), -1, out stmt, IntPtr.Zero);
+                if (rc != SQLITE_OK)
+                {
+                    string err = SqliteErr(db, rc);
+                    if (IsLocked(rc, err) && attempt < 2) { Thread.Sleep(500); continue; }
+                    throw new InvalidOperationException(err);
+                }
+                var rows = new List<GoRow>();
+                while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+                {
+                    string rid = ColText(stmt, 0);
+                    string data = ColText(stmt, 1);
+                    if (string.IsNullOrEmpty(data) || data.IndexOf("opencode-go", StringComparison.Ordinal) < 0) continue;
+                    Dictionary<string, object> d;
+                    try { d = js.DeserializeObject(data) as Dictionary<string, object>; }
+                    catch { continue; }
+                    if (d == null) continue;
+                    object provObj, costObj, timeObj;
+                    if (!d.TryGetValue("providerID", out provObj) || (provObj as string) != "opencode-go") continue;
+                    if (!d.TryGetValue("cost", out costObj) || costObj == null || costObj is bool) continue;
+                    if (!d.TryGetValue("time", out timeObj)) continue;
+                    var timeDict = timeObj as Dictionary<string, object>;
+                    object createdObj = null;
+                    if (timeDict == null || !timeDict.TryGetValue("created", out createdObj) || createdObj == null || createdObj is bool) continue;
+                    double cost, created;
+                    try
+                    {
+                        cost = Convert.ToDouble(costObj, CultureInfo.InvariantCulture);
+                        created = Convert.ToDouble(createdObj, CultureInfo.InvariantCulture);
+                    }
+                    catch { continue; }
+                    if (created > 1e11) created /= 1000.0;
+                    rows.Add(new GoRow { Id = rid, Cost = cost, Time = created });
+                }
+                if (rc != SQLITE_DONE)
+                {
+                    string err = SqliteErr(db, rc);
+                    if (IsLocked(rc, err) && attempt < 2) { Thread.Sleep(500); continue; }
+                    throw new InvalidOperationException(err);
+                }
+                return rows;
+            }
+            finally
+            {
+                if (stmt != IntPtr.Zero) sqlite3_finalize(stmt);
+                if (db != IntPtr.Zero) sqlite3_close(db);
+            }
+        }
+        return new List<GoRow>();
+    }
+
+    // OpenCode Go plan limits (the same for every subscriber): $12 per 5 hours, $30 per week
+    static void LoadGoLimits(out double limit5, out double limitW) { limit5 = 12.0; limitW = 30.0; }
+
+    static double Percent(double spend, double limit)
+    {
+        return limit > 0 ? Math.Max(0.0, 1.0 - spend / limit) * 100.0 : 0.0;
+    }
+
+    public static Dictionary<string, object> ReadGoBlock()
+    {
+        try
+        {
+            var rows = new List<GoRow>();
+            var seen = new HashSet<string>();
+            int opened = 0;
+            string lastError = null;
+            foreach (var path in DbPaths())
+            {
+                try
+                {
+                    var got = ReadGoDb(path);
+                    opened++;
+                    for (int i = 0; i < got.Count; i++)
+                    {
+                        var r = got[i];
+                        if (r.Id != null) { if (!seen.Add(r.Id)) continue; }
+                        rows.Add(r);
+                    }
+                }
+                catch (Exception ex) { lastError = ex.Message; }
+            }
+            if (opened == 0)
+                return new Dictionary<string, object> { { "ok", false }, { "data", null }, { "error", lastError ?? "db_missing" } };
+
+            double nowEpoch = NowUnix();
+            var items = new List<GoRow>();
+            for (int i = 0; i < rows.Count; i++)
+                if (rows[i].Time <= nowEpoch) items.Add(rows[i]);
+            items.Sort((x, y) => x.Time.CompareTo(y.Time));
+
+            double limit5, limitW;
+            LoadGoLimits(out limit5, out limitW);
+
+            Dictionary<string, object> five;
+            if (items.Count == 0)
+            {
+                five = new Dictionary<string, object> { { "percent", 100.0 }, { "spend", 0.0 }, { "limit", limit5 }, { "resets_at", null }, { "active", false } };
+            }
+            else
+            {
+                double start = items[0].Time;
+                for (int i = 0; i < items.Count; i++)
+                    if (items[i].Time >= start + 18000.0) start = items[i].Time;
+                if (nowEpoch >= start + 18000.0)
+                    five = new Dictionary<string, object> { { "percent", 100.0 }, { "spend", 0.0 }, { "limit", limit5 }, { "resets_at", null }, { "active", false } };
+                else
+                {
+                    double spend = 0.0;
+                    for (int i = 0; i < items.Count; i++)
+                        if (items[i].Time >= start && items[i].Time < start + 18000.0) spend += items[i].Cost;
+                    five = new Dictionary<string, object> { { "percent", Percent(spend, limit5) }, { "spend", spend }, { "limit", limit5 }, { "resets_at", start + 18000.0 }, { "active", true } };
+                }
+            }
+
+            DateTime utc = DateTime.UtcNow;
+            int daysSinceMon = ((int)utc.DayOfWeek + 6) % 7;
+            DateTime weekStart = new DateTime(utc.Year, utc.Month, utc.Day, 0, 0, 0, DateTimeKind.Utc).AddDays(-daysSinceMon);
+            double ws = new DateTimeOffset(weekStart).ToUnixTimeSeconds();
+            double we = new DateTimeOffset(weekStart.AddDays(7)).ToUnixTimeSeconds();
+            double weekSpend = 0.0;
+            for (int i = 0; i < items.Count; i++)
+                if (items[i].Time >= ws && items[i].Time < we) weekSpend += items[i].Cost;
+            var week = new Dictionary<string, object> { { "percent", Percent(weekSpend, limitW) }, { "spend", weekSpend }, { "limit", limitW }, { "resets_at", we } };
+
+            var data = new Dictionary<string, object> { { "five_hour", five }, { "week", week } };
+            return new Dictionary<string, object> { { "ok", true }, { "data", data }, { "error", null } };
+        }
+        catch (Exception ex)
+        {
+            return new Dictionary<string, object> { { "ok", false }, { "data", null }, { "error", ex.Message } };
+        }
+    }
+
+    public static string ReadGoJson()
+    {
+        var obj = new Dictionary<string, object> { { "updated", NowUnix() }, { "go", ReadGoBlock() } };
+        return NewSerializer().Serialize(obj);
+    }
+
+    public static string ReadExtrasJson()
+    {
+        var go = ReadGoBlock();
+        var agy = ReadAgyBlock();
+        var obj = new Dictionary<string, object> { { "updated", NowUnix() }, { "agy", agy }, { "go", go } };
+        return NewSerializer().Serialize(obj);
+    }
+
+    public static int Probe(string kind, string outPath)
+    {
+        try
+        {
+            kind = (kind ?? "").Trim().ToLowerInvariant();
+            outPath = (outPath ?? "").Trim();
+            if (string.IsNullOrEmpty(outPath)) return 1;
+            if (kind == "claude")
+            {
+                string json = ReadClaude();
+                if (json == null) { File.WriteAllText(outPath, "{}", Utf8NoBom); return 1; }
+                File.WriteAllText(outPath, json, Utf8NoBom);
+                return 0;
+            }
+            if (kind == "agy")
+            {
+                var agy = ReadAgyBlock();
+                var obj = new Dictionary<string, object> { { "updated", NowUnix() }, { "agy", agy } };
+                File.WriteAllText(outPath, NewSerializer().Serialize(obj), Utf8NoBom);
+                return agy["ok"] is bool && (bool)agy["ok"] ? 0 : 1;
+            }
+            if (kind == "go")
+            {
+                var go = ReadGoBlock();
+                var obj = new Dictionary<string, object> { { "updated", NowUnix() }, { "go", go } };
+                File.WriteAllText(outPath, NewSerializer().Serialize(obj), Utf8NoBom);
+                return go["ok"] is bool && (bool)go["ok"] ? 0 : 1;
+            }
+            return 1;
+        }
+        catch { return 1; }
     }
 }
 
@@ -110,6 +790,7 @@ static class Program
     static int Main(string[] a)
     {
         if (a.Length > 0 && a[0] == "--hook") return Hook();
+        if (a.Length > 2 && a[0] == "--probe") return Readers.Probe(a[1], a[2]);
         if (a.Length > 1 && a[0] == "--lang") { L.Save(a[1] == "tr"); return 0; }
         L.Load();
         N.SetProcessDPIAware();
@@ -176,7 +857,6 @@ class Perch : Form
     // drop the working set (what Task Manager shows); pages Perch touches again come back on demand
     static void Trim() { GC.Collect(); GC.WaitForPendingFinalizers(); N.SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1)); }
     static bool Running(params string[] names) { foreach (var n in names) { var ps = Process.GetProcessesByName(n); bool any = ps.Length > 0; foreach (var p in ps) p.Dispose(); if (any) return true; } return false; }
-    static readonly string Gauge = Path.GetFullPath(Path.Combine(Program.Dir, "..", "Gauge", "gauge.py"));
 
     public Perch()
     {
@@ -369,7 +1049,8 @@ class Perch : Form
         {
             try
             {
-                Hidden.Run(Hidden.Py + " \"" + Path.Combine(Program.Dir, "usage.py") + "\"", Program.Dir, null, 60000);
+                string json = Readers.ReadClaude();
+                if (json != null) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "usage.json"), json, new UTF8Encoding(false));
             }
             catch { }
             try
@@ -399,10 +1080,10 @@ class Perch : Form
         if (old.WU >= 0 && nq.WU >= 0 && nq.WU != old.WU) sc.Drop_(card, 1, nq.WU - old.WU);
     }
 
-    // DeepSeek only (gauge.py --go reads a local DB, ~1.5 s); at most every 30 s
+    // DeepSeek only (reads a local SQLite DB); at most every 30 s
     void QuickExtras()
     {
-        if (quickRunning || extraRefreshing || !File.Exists(Gauge) || (DateTime.Now - lastQuick).TotalSeconds < 30) return;
+        if (quickRunning || extraRefreshing || !Readers.HasGo() || (DateTime.Now - lastQuick).TotalSeconds < 30) return;
         quickRunning = true; lastQuick = DateTime.Now;
         new Thread(() =>
         {
@@ -424,26 +1105,22 @@ class Perch : Form
     {
         try
         {
-            string tmp = Path.Combine(Program.Dir, "go.tmp");
-            Hidden.Run(Hidden.Py + " \"" + Gauge + "\" --go", Path.GetDirectoryName(Gauge), tmp, 15000);
-            string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
-            if (o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
+            string o = Readers.ReadGoJson();
+            if (o != null && o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o), new UTF8Encoding(false));
         }
         catch { }
     }
 
     void RefreshExtras()
     {
-        if (extraRefreshing || !File.Exists(Gauge)) return;
+        if (extraRefreshing || !Readers.HasExtras()) return;
         extraRefreshing = true; sc.ExtraRefreshing = true; lastExtra = DateTime.Now;
         new Thread(() =>
         {
             try
             {
-                string tmp = Path.Combine(Program.Dir, "extras.tmp");
-                Hidden.Run(Hidden.Py + " \"" + Gauge + "\" --json", Path.GetDirectoryName(Gauge), tmp, 90000);
-                string o = File.Exists(tmp) ? File.ReadAllText(tmp, Encoding.UTF8) : "";
-                if (o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o));
+                string o = Readers.ReadExtrasJson();
+                if (o != null && o.TrimStart().StartsWith("{")) lock (fileLock) File.WriteAllText(Path.Combine(Program.Dir, "extras.json"), KeepGood(o), new UTF8Encoding(false));
             }
             catch { }
             try
@@ -1071,7 +1748,7 @@ class Quota
     public int SU, WU; public string SR = "", WR = ""; public long At; // SU/WU = used %, -1 = unknown
     public double Age { get { return DateTimeOffset.UtcNow.ToUnixTimeSeconds() - At; } }
 
-    // Gemini (agy) and DeepSeek (OpenCode Go) from the sister app Gauge: gauge.py --json (percent = remaining)
+    // Gemini (agy) and DeepSeek (OpenCode Go), read by Readers into extras.json (percent = remaining)
     public static Quota[] LoadExtras()
     {
         var r = new Quota[2];
