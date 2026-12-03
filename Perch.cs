@@ -485,7 +485,7 @@ static class Readers
     }
 
     // ---- OpenCode Go reader (port of gauge.py _read_go_db + go_usage) ----
-    class GoRow { public string Id; public double Cost; public double Time; }
+    class GoRow { public string Id, Model; public double Cost; public double Time; }
 
     static byte[] Utf8Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
 
@@ -562,7 +562,7 @@ static class Readers
                 }
 
                 // fast path: let SQLite pick the fields out of the JSON (~1 s instead of ~5 s); old builds without JSON1 fall back
-                rc = sqlite3_prepare_v2(db, Utf8Z("select id, json_extract(data,'$.cost'), json_extract(data,'$.time.created') from message " +
+                rc = sqlite3_prepare_v2(db, Utf8Z("select id, json_extract(data,'$.cost'), json_extract(data,'$.time.created'), json_extract(data,'$.modelID') from message " +
                     "where json_extract(data,'$.providerID')='opencode-go' and json_extract(data,'$.cost') is not null and json_extract(data,'$.time.created') is not null"), -1, out stmt, IntPtr.Zero);
                 if (rc == SQLITE_OK)
                 {
@@ -573,7 +573,7 @@ static class Readers
                         if (!double.TryParse(ColText(stmt, 1), NumberStyles.Float, CultureInfo.InvariantCulture, out cost)) continue;
                         if (!double.TryParse(ColText(stmt, 2), NumberStyles.Float, CultureInfo.InvariantCulture, out created)) continue;
                         if (created > 1e11) created /= 1000.0;
-                        fast.Add(new GoRow { Id = ColText(stmt, 0), Cost = cost, Time = created });
+                        fast.Add(new GoRow { Id = ColText(stmt, 0), Cost = cost, Time = created, Model = ColText(stmt, 3) });
                     }
                     if (rc == SQLITE_DONE) return fast;
                     string ferr = SqliteErr(db, rc);
@@ -613,7 +613,8 @@ static class Readers
                     }
                     catch { continue; }
                     if (created > 1e11) created /= 1000.0;
-                    rows.Add(new GoRow { Id = rid, Cost = cost, Time = created });
+                    object mo; d.TryGetValue("modelID", out mo);
+                    rows.Add(new GoRow { Id = rid, Cost = cost, Time = created, Model = mo as string });
                 }
                 if (rc != SQLITE_DONE)
                 {
@@ -706,7 +707,19 @@ static class Readers
                 if (items[i].Time >= ws && items[i].Time < we) weekSpend += items[i].Cost;
             var week = new Dictionary<string, object> { { "percent", Percent(weekSpend, limitW) }, { "spend", weekSpend }, { "limit", limitW }, { "resets_at", we } };
 
-            var data = new Dictionary<string, object> { { "five_hour", five }, { "week", week } };
+            // calendar month (OpenCode Go: $60) and this week's top models, for the tooltip
+            var ml = DateTime.Now; double ms = new DateTimeOffset(new DateTime(ml.Year, ml.Month, 1)).ToUnixTimeSeconds();
+            double monthSpend = 0.0; var per = new Dictionary<string, double>();
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (items[i].Time >= ms) monthSpend += items[i].Cost;
+                if (items[i].Time >= ws && items[i].Time < we) { string m = items[i].Model ?? "?"; double c; per.TryGetValue(m, out c); per[m] = c + items[i].Cost; }
+            }
+            var top = new List<KeyValuePair<string, double>>(per); top.Sort((x, y) => y.Value.CompareTo(x.Value));
+            var models = new List<object>();
+            for (int i = 0; i < top.Count && i < 3; i++) models.Add(new Dictionary<string, object> { { "model", top[i].Key }, { "cost", top[i].Value } });
+            var month = new Dictionary<string, object> { { "spend", monthSpend }, { "limit", 60.0 } };
+            var data = new Dictionary<string, object> { { "five_hour", five }, { "week", week }, { "month", month }, { "models", models } };
             return new Dictionary<string, object> { { "ok", true }, { "data", data }, { "error", null } };
         }
         catch (Exception ex)
@@ -1167,6 +1180,8 @@ class Perch : Form
             var q = all[i];
             if (q == null) { if (i == 0) sb.AppendLine(L.T("Claude: quota could not be read", "Claude: kota okunamadı")); continue; }
             sb.AppendLine(longName[i] + "  ·  " + L.T("5 hours: ", "5 saat: ") + row(q.SU, q.SR) + "  ·  " + L.T("week: ", "hafta: ") + row(q.WU, q.WR));
+            if (q.Pool != null) sb.AppendLine("    " + L.T("Antigravity Claude/GPT pool", "Antigravity Claude/GPT havuzu") + "  ·  " + L.T("5 hours: ", "5 saat: ") + row(q.Pool.SU, q.Pool.SR) + "  ·  " + L.T("week: ", "hafta: ") + row(q.Pool.WU, q.Pool.WR));
+            if (q.Note != "") sb.AppendLine("    " + q.Note);
         }
         sb.Append(L.T("Click Claude: pet it · Hover the quota: see all · Click it: refresh all",
                       "Claude'a tıkla: sev · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile"));
@@ -1746,12 +1761,13 @@ static class Shots
 class Quota
 {
     public int SU, WU; public string SR = "", WR = ""; public long At; // SU/WU = used %, -1 = unknown
+    public Quota Pool; public string Note = ""; // tooltip extras: agy's Claude/GPT pool, DeepSeek month + top models
     public double Age { get { return DateTimeOffset.UtcNow.ToUnixTimeSeconds() - At; } }
 
     // Gemini (agy) and DeepSeek (OpenCode Go), read by Readers into extras.json (percent = remaining)
     public static Quota[] LoadExtras()
     {
-        var r = new Quota[2];
+        var r = new Quota[2]; Quota claudePool = null;
         try
         {
             var d = (Dictionary<string, object>)new System.Web.Script.Serialization.JavaScriptSerializer()
@@ -1760,12 +1776,21 @@ class Quota
             var agy = d["agy"] as Dictionary<string, object>;
             if (agy != null && agy["groups"] is object[])
                 foreach (Dictionary<string, object> grp in (object[])agy["groups"])
+                {
                     if ((string)grp["group"] == "GEMINI MODELS") r[0] = FromGauge(grp["five_hour"], grp["weekly"], at);
+                    else if (((string)grp["group"]).StartsWith("CLAUDE")) claudePool = FromGauge(grp["five_hour"], grp["weekly"], at);
+                }
+            if (r[0] != null && claudePool != null) r[0].Pool = claudePool;
             var go = d["go"] as Dictionary<string, object>;
             if (go != null && go["data"] is Dictionary<string, object>)
             {
                 var gd = (Dictionary<string, object>)go["data"];
                 r[1] = FromGauge(gd["five_hour"], gd["week"], at);
+                var mo = gd.ContainsKey("month") ? gd["month"] as Dictionary<string, object> : null;
+                if (mo != null) r[1].Note = L.T("month: $", "ay: $") + Convert.ToDouble(mo["spend"]).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + " / $60";
+                if (gd.ContainsKey("models") && gd["models"] is object[])
+                    foreach (Dictionary<string, object> m in (object[])gd["models"])
+                        r[1].Note += "  ·  " + m["model"] + " $" + Convert.ToDouble(m["cost"]).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
             }
         }
         catch { }
