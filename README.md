@@ -20,9 +20,9 @@ The UI is in English. Turkish is under right click → *Language*, or run `Perch
 
 ## How the quota is read
 
-There is no public API for the subscription quota. `usage.py` opens `claude` in a hidden terminal, types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It runs every 5 minutes and takes about 4 seconds.
+There is no public API for the subscription quota. `usage.py` opens `claude` in a hidden terminal, types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It takes about 4 seconds, and Perch only does it when the numbers can have changed: every 5 minutes while Claude Code is working, right after a reply, when a window resets, and once an hour as a fallback (for use on other devices).
 
-If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../Gauge/gauge.py`), Perch also reads Gemini (Antigravity) and DeepSeek (OpenCode Go) quotas from it, every 10 minutes. The Claude card always shows. The other two slide out from behind it for 25 seconds when their numbers go up or down, and whenever you hover the Claude card. Hovering refreshes only what can be read instantly (DeepSeek, from a local database). Clicking the card refreshes all three. Without Gauge you get only the Claude card.
+If Gauge (a sister app, not published yet) sits next to the `perch` folder (`../Gauge/gauge.py`), Perch also reads Gemini (Antigravity) and DeepSeek (OpenCode Go) quotas from it, every 10 minutes while agy or OpenCode is running, when a window resets, and once an hour otherwise. The Claude card always shows. The other two slide out from behind it for 25 seconds when their numbers go up or down, and whenever you hover the Claude card. Hovering refreshes only what can be read instantly (DeepSeek, from a local database). Clicking the card refreshes all three. Without Gauge you get only the Claude card.
 
 ## Setup
 

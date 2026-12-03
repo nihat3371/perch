@@ -28,6 +28,7 @@ static class N
     public delegate void WinEvent(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time);
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEvent cb, uint pid, uint tid, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSize(IntPtr p, IntPtr min, IntPtr max);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
 }
@@ -170,7 +171,11 @@ class Perch : Form
     bool refreshing, extraRefreshing, quickRunning, wasOverCards;
     DateTime lastQuick = DateTime.MinValue;
     static readonly object fileLock = new object();
-    DateTime lastQuota = DateTime.MinValue, lastExtra = DateTime.MinValue;
+    DateTime lastQuota = DateTime.MinValue, lastExtra = DateTime.MinValue, claudeUsed = DateTime.MinValue, otherUsed = DateTime.MinValue, lastProcScan = DateTime.MinValue;
+    bool wasCalm;
+    // drop the working set (what Task Manager shows); pages Perch touches again come back on demand
+    static void Trim() { GC.Collect(); GC.WaitForPendingFinalizers(); N.SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1)); }
+    static bool Running(params string[] names) { foreach (var n in names) { var ps = Process.GetProcessesByName(n); bool any = ps.Length > 0; foreach (var p in ps) p.Dispose(); if (any) return true; } return false; }
     static readonly string Gauge = Path.GetFullPath(Path.Combine(Program.Dir, "..", "Gauge", "gauge.py"));
 
     public Perch()
@@ -235,6 +240,8 @@ class Perch : Form
         wasOverCards = overCards;
         sc.Step(dt);
         anim.Interval = sc.Calm ? 110 : 40;
+        if (sc.Calm && !wasCalm) Trim(); // fell asleep: hand idle pages back to Windows
+        wasCalm = sc.Calm;
         Invalidate();
     }
 
@@ -301,7 +308,7 @@ class Perch : Form
     void Watch()
     {
         if (L.Load()) { BuildMenu(); UpdateTip(); }
-        if (FullscreenApp() || Spot().IsEmpty) { if (Visible) { Hide(); anim.Stop(); } }
+        if (FullscreenApp() || Spot().IsEmpty) { if (Visible) { Hide(); anim.Stop(); Trim(); } }
         else
         {
             if (!Visible) { Show(); anim.Start(); }
@@ -309,9 +316,19 @@ class Perch : Form
             N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // keep above the taskbar
         }
         ReadStates();
-        var age = (DateTime.Now - lastQuota).TotalMinutes;
-        if (age > 5 || (sc.State == "done" && age > 1.5)) RefreshQuota();
-        if ((DateTime.Now - lastExtra).TotalMinutes > 10) RefreshExtras();
+        // read quotas only when they can have changed: each read starts claude.exe (~300 MB for ~4 s) or agy (~26 s)
+        var now = DateTime.Now;
+        if (sc.State == "think" || sc.State == "tool" || sc.State == "wait" || sc.State == "done") claudeUsed = now;
+        if ((now - lastProcScan).TotalSeconds >= 5)
+        {
+            lastProcScan = now;
+            if (!extraRefreshing && !quickRunning && Running("agy", "Antigravity", "opencode")) otherUsed = now;
+        }
+        var age = (now - lastQuota).TotalMinutes;
+        if (sc.Q == null ? age > 5 : (claudeUsed > lastQuota && age > 5) || (sc.State == "done" && age > 1.5) || (sc.Q.ResetSince() && age > 2) || age > 60) RefreshQuota();
+        var eage = (now - lastExtra).TotalMinutes;
+        bool extraReset = (sc.Extra[0] != null && sc.Extra[0].ResetSince()) || (sc.Extra[1] != null && sc.Extra[1].ResetSince());
+        if ((otherUsed > lastExtra && eage > 10) || (extraReset && eage > 2) || eage > 60) RefreshExtras();
     }
 
     // what is Claude doing? read state/*.txt written by the hooks
@@ -1096,15 +1113,31 @@ class Quota
     }
 
     // "23:10" or "8 Dec 01:00" (local time) -> "2h 15m" / "3d 4h"
-    public static string Left(string reset)
+    // the first moment matching "23:10" / "8 Dec 01:00" (local time) that is not before `from`
+    public static DateTime? ResetAt(string reset, DateTime from)
     {
         DateTime t;
         var ci = System.Globalization.CultureInfo.InvariantCulture;
+        if (DateTime.TryParseExact(reset, "H:mm", ci, System.Globalization.DateTimeStyles.None, out t)) { t = from.Date + t.TimeOfDay; if (t < from) t = t.AddDays(1); }
+        else if (DateTime.TryParseExact(reset, "d MMM H:mm", ci, System.Globalization.DateTimeStyles.None, out t)) { t = new DateTime(from.Year, t.Month, t.Day, t.Hour, t.Minute, 0); if (t < from.AddDays(-1)) t = t.AddYears(1); }
+        else return null;
+        return t;
+    }
+
+    // has one of this quota's windows reset since it was read? then the numbers are stale without any use
+    public bool ResetSince()
+    {
+        var read = DateTimeOffset.FromUnixTimeSeconds(At).LocalDateTime;
+        foreach (var r in new[] { SR, WR }) { var t = ResetAt(r, read); if (t != null && t.Value <= DateTime.Now) return true; }
+        return false;
+    }
+
+    public static string Left(string reset)
+    {
         var now = DateTime.Now;
-        if (DateTime.TryParseExact(reset, "H:mm", ci, System.Globalization.DateTimeStyles.None, out t)) { if (t < now) t = t.AddDays(1); }
-        else if (DateTime.TryParseExact(reset, "d MMM H:mm", ci, System.Globalization.DateTimeStyles.None, out t)) { if (t < now.AddDays(-1)) t = t.AddYears(1); }
-        else return "";
-        var d = t - now;
+        var rt = ResetAt(reset, now);
+        if (rt == null) return "";
+        var d = rt.Value - now;
         if (d.TotalMinutes < 1) return L.T("now", "şimdi");
         string D = L.T("d", "g"), H = L.T("h", "s"), M = L.T("m", "d");
         if (d.TotalDays >= 1) return (int)d.TotalDays + D + (d.Hours > 0 ? " " + d.Hours + H : "");
