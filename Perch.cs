@@ -173,7 +173,7 @@ class Perch : Form
     public Perch()
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; DoubleBuffered = true;
-        StartPosition = FormStartPosition.Manual; Size = new Size(W, 40); Text = "Perch";
+        StartPosition = FormStartPosition.Manual; Size = new Size(W, 40); Text = "Perch"; BackColor = TransparencyKey = bg;
         BuildMenu();
         sc.Q = Quota.Load(); sc.Extra = Quota.LoadExtras();
         anim.Interval = 40; anim.Tick += (s, e) => Frame();
@@ -258,6 +258,9 @@ class Perch : Form
             {
                 using (var b = new Bitmap(1, 1))
                 using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(r.X - 4, r.Y + r.Height / 2, 0, 0, new Size(1, 1)); bg = b.GetPixel(0, 0); }
+                // the background is a color key: those pixels are see-through and click-through, so the real
+                // (translucent) taskbar shows behind Claude instead of a flat box
+                BackColor = TransparencyKey = bg;
             }
             catch { }
             Bounds = r; sc.Height = r.Height;
@@ -452,8 +455,8 @@ class Perch : Form
             if (q == null) { if (i == 0) sb.AppendLine(L.T("Claude: quota could not be read", "Claude: kota okunamadı")); continue; }
             sb.AppendLine(longName[i] + "  ·  " + L.T("5 hours: ", "5 saat: ") + row(q.SU, q.SR) + "  ·  " + L.T("week: ", "hafta: ") + row(q.WU, q.WR));
         }
-        sb.Append(L.T("Click Claude: pet it · Click empty space: it walks there · Hover the quota: see all · Click it: refresh all",
-                      "Claude'a tıkla: sev · Boşluğa tıkla: oraya yürüsün · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile"));
+        sb.Append(L.T("Click Claude: pet it · Hover the quota: see all · Click it: refresh all",
+                      "Claude'a tıkla: sev · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile"));
         tip.SetToolTip(this, sb.ToString());
     }
 
