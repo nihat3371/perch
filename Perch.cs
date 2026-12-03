@@ -803,6 +803,7 @@ static class Program
     static int Main(string[] a)
     {
         if (a.Length > 0 && a[0] == "--hook") return Hook();
+        if (a.Length > 0 && a[0] == "--status") return Status();
         if (a.Length > 2 && a[0] == "--probe") return Readers.Probe(a[1], a[2]);
         if (a.Length > 1 && a[0] == "--lang") { L.Save(a[1] == "tr"); return 0; }
         L.Load();
@@ -826,6 +827,42 @@ static class Program
     }
 
     // Hook mode: read the event JSON from stdin, write state/<session>.txt
+    // Claude Code statusLine command: the JSON on stdin carries rate_limits (5h / 7d used % and reset time) taken from
+    // the API responses Claude Code already gets, so the quota comes for free while a session runs. Writes usage.json.
+    static int Status()
+    {
+        try
+        {
+            string input;
+            using (var r = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false))) input = r.ReadToEnd();
+            var d = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(input.TrimStart('﻿')) as Dictionary<string, object>;
+            var rl = d != null && d.ContainsKey("rate_limits") ? d["rate_limits"] as Dictionary<string, object> : null;
+            var fh = rl != null && rl.ContainsKey("five_hour") ? rl["five_hour"] as Dictionary<string, object> : null;
+            var sd = rl != null && rl.ContainsKey("seven_day") ? rl["seven_day"] as Dictionary<string, object> : null;
+            if (fh == null || sd == null) return 0;
+            Func<Dictionary<string, object>, int> used = m => (int)Math.Round(Convert.ToDouble(m["used_percentage"], CultureInfo.InvariantCulture));
+            Func<Dictionary<string, object>, bool, string> reset = (m, day) =>
+            {
+                if (!m.ContainsKey("resets_at") || m["resets_at"] == null) return "";
+                double v = Convert.ToDouble(m["resets_at"], CultureInfo.InvariantCulture); if (v > 1e11) v /= 1000;
+                var t = DateTimeOffset.FromUnixTimeSeconds((long)v).LocalDateTime;
+                return t.ToString(day ? "d MMM HH:mm" : "HH:mm", CultureInfo.InvariantCulture);
+            };
+            var js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            string json = string.Format(CultureInfo.InvariantCulture,
+                "{{\"session\": {{\"used\": {0}, \"reset\": {1}}}, \"week\": {{\"used\": {2}, \"reset\": {3}}}, \"at\": {4}, \"src\": \"statusline\"}}",
+                used(fh), js.Serialize(reset(fh, false)), used(sd), js.Serialize(reset(sd, true)), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            string path = Path.Combine(Dir, "usage.json"), tmp = path + "." + Process.GetCurrentProcess().Id + ".tmp";
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+            L.Load(); // what the CLI shows under the prompt: quota left
+            byte[] line = new UTF8Encoding(false).GetBytes("✻ " + L.T("5h ", "5s ") + L.Pct(100 - used(fh)) + "  ·  " + L.T("wk ", "hf ") + L.Pct(100 - used(sd)) + L.T(" left", " kaldı"));
+            using (var o = Console.OpenStandardOutput()) o.Write(line, 0, line.Length);
+        }
+        catch { }
+        return 0;
+    }
+
     static int Hook()
     {
         try
@@ -1017,8 +1054,11 @@ class Perch : Form
             lastProcScan = now;
             if (!extraRefreshing && !quickRunning && Running("agy", "Antigravity", "opencode")) otherUsed = now;
         }
+        // the statusLine command (Perch.exe --status) keeps usage.json fresh for free while Claude Code runs; pick that up
+        if (!refreshing) try { if (File.GetLastWriteTimeUtc(Path.Combine(Program.Dir, "usage.json")) != usageSeen) { ApplyQuota(); UpdateTip(); } } catch { }
         var age = (now - lastQuota).TotalMinutes;
-        if (sc.Q == null ? age > 5 : (claudeUsed > lastQuota && age > 5) || (sc.State == "done" && age > 1.5) || (sc.Q.ResetSince() && age > 2) || age > 60) RefreshQuota();
+        double fresh = sc.Q == null ? 1e9 : sc.Q.Age; // seconds since usage.json was written (by a probe or by the statusline)
+        if (sc.Q == null ? age > 5 : (claudeUsed > lastQuota && age > 5 && fresh > 300) || (sc.State == "done" && age > 1.5 && fresh > 90) || (sc.Q.ResetSince() && age > 2) || (age > 60 && fresh > 3600)) RefreshQuota();
         var eage = (now - lastExtra).TotalMinutes;
         bool extraReset = (sc.Extra[0] != null && sc.Extra[0].ResetSince()) || (sc.Extra[1] != null && sc.Extra[1].ResetSince());
         if ((otherUsed > lastExtra && eage > 10) || (extraReset && eage > 2) || eage > 60) RefreshExtras();
@@ -1054,6 +1094,18 @@ class Perch : Form
         sc.SetState(next, bestDet);
     }
 
+    DateTime usageSeen;
+    void ApplyQuota()
+    {
+        try { usageSeen = File.GetLastWriteTimeUtc(Path.Combine(Program.Dir, "usage.json")); } catch { }
+        var old = sc.Q; var nq = Quota.Load();
+        if (nq == null) return;
+        if (old != null && nq.SU + 30 < old.SU) { sc.Confetti(); sc.Say(L.T("Quota reset!", "Kota yenilendi!"), 4); }
+        else if (old != null && nq.SU >= 90 && old.SU < 90) sc.Say(L.T("Quota running low, go easy!", "Kota azaldı, idareli!"), 4);
+        else Compare(0, old, nq);
+        sc.Q = nq;
+    }
+
     void RefreshQuota()
     {
         if (refreshing) return;
@@ -1068,18 +1120,7 @@ class Perch : Form
             catch { }
             try
             {
-                BeginInvoke((Action)(() =>
-                {
-                    var old = sc.Q; var nq = Quota.Load();
-                    if (nq != null)
-                    {
-                        if (old != null && nq.SU + 30 < old.SU) { sc.Confetti(); sc.Say(L.T("Quota reset!", "Kota yenilendi!"), 4); }
-                        else if (old != null && nq.SU >= 90 && old.SU < 90) sc.Say(L.T("Quota running low, go easy!", "Kota azaldı, idareli!"), 4);
-                        else Compare(0, old, nq);
-                        sc.Q = nq;
-                    }
-                    refreshing = false; sc.Refreshing = false; UpdateTip();
-                }));
+                BeginInvoke((Action)(() => { ApplyQuota(); refreshing = false; sc.Refreshing = false; UpdateTip(); }));
             }
             catch { }
         }) { IsBackground = true };

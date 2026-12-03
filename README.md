@@ -22,6 +22,8 @@ The UI is in English. Turkish is under right click → *Language*, or run `Perch
 
 There is no public API for the subscription quota. Perch opens `claude` in a hidden terminal (Windows' own ConPTY, on an invisible desktop), types `/usage` and reads the numbers off the screen. This makes no model call and costs nothing. It takes about 4 seconds, and Perch only does it when the numbers can have changed: every 5 minutes while Claude Code is working, right after a reply, when a window resets, and once an hour as a fallback (for use on other devices).
 
+Better still, set Perch as your status line (step 4 below). Claude Code hands every status line command the 5-hour and weekly usage it already gets back from the API, so while you use Claude Code in a terminal the quota updates on every reply for free, and Perch skips the hidden `claude` run (about 300 MB for 4 seconds). The desktop app does not run status line commands, so sessions there still use the hidden read.
+
 If you use them, Perch also reads Gemini quota from Antigravity (`agy` → `/usage`, the same way) and DeepSeek spend from OpenCode Go's local database (`opencode.db`, read-only, against the plan's $12 per 5 hours and $30 per week). It does so every 10 minutes while agy or OpenCode is running, when a window resets, and once an hour otherwise. The Claude card always shows. The other two slide out from behind it for 25 seconds when their numbers go up or down, and whenever you hover the Claude card. Hovering refreshes only what can be read instantly (DeepSeek, from a local database). Clicking the card refreshes all three. Without agy or OpenCode you get only the Claude card.
 
 ## Setup
@@ -44,7 +46,13 @@ Needs Windows 10 (1809 or later) or 11 and the Claude Code CLI at `~/.local/bin/
 }
 ```
 
-4. Run `Perch.exe`. Right click it for *Start with Windows*, *Language*, a tea break, or *Quit*.
+4. Optional, recommended: add the status line too. It also shows the quota left under the prompt.
+
+```json
+"statusLine": { "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --status", "padding": 0 }
+```
+
+5. Run `Perch.exe`. Right click it for *Start with Windows*, *Language*, a tea break, or *Quit*.
 
 ## Notes
 
