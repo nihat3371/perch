@@ -25,6 +25,9 @@ static class N
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")] static extern IntPtr SetLong64(IntPtr h, int i, IntPtr v);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLong")] static extern IntPtr SetLong32(IntPtr h, int i, IntPtr v);
+    public static void SetOwner(IntPtr h, IntPtr owner) { if (IntPtr.Size == 8) SetLong64(h, -8, owner); else SetLong32(h, -8, owner); } // GWLP_HWNDPARENT
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
 }
@@ -116,7 +119,8 @@ static class Program
         {
             if (!fresh) return 0;
             Application.EnableVisualStyles();
-            Application.Run(new Perch());
+            // owned by the taskbar: if explorer restarts, Windows destroys Perch with it, so come back
+            do Application.Run(new Perch()); while (!Perch.Quitting);
         }
         return 0;
     }
@@ -279,8 +283,16 @@ class Perch : Form
         return r.L <= s.Left && r.T <= s.Top && r.Rt >= s.Right && r.B >= s.Bottom;
     }
 
+    public static bool Quitting; // set on any real close (menu, logoff, kill); not when the taskbar takes Perch down with it
+    IntPtr owner;
+    protected override void OnFormClosing(FormClosingEventArgs e) { Quitting = true; base.OnFormClosing(e); }
+    protected override void OnHandleDestroyed(EventArgs e) { anim.Stop(); slow.Stop(); tip.Dispose(); base.OnHandleDestroyed(e); }
+
     void Watch()
     {
+        // owned by the taskbar, so Windows always keeps Perch above it (thumbnail previews raise the taskbar)
+        IntPtr tb = N.FindWindow("Shell_TrayWnd", null);
+        if (tb != IntPtr.Zero && tb != owner) { N.SetOwner(Handle, tb); owner = tb; }
         if (L.Load()) { BuildMenu(); UpdateTip(); }
         if (FullscreenApp() || Spot().IsEmpty) { if (Visible) { Hide(); anim.Stop(); } }
         else
