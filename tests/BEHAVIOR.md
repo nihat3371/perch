@@ -12,13 +12,14 @@ All files live in the exe's own folder (`<dir>`): `state\`, `usage.json`, `extra
 `%PERCH_HOME%\.local\share\opencode\opencode.db`. `agy` is at `%LOCALAPPDATA%\agy\bin\agy.exe`.
 
 ### A1 `--hook` (auto)
-Reads one Claude Code hook event (JSON) from stdin and writes `<dir>\state\<session_id>.txt` = `state|detail|unix_seconds`.
+Reads one Claude Code hook event (JSON) from stdin and writes `<dir>\state\<session_id>.txt` = `state|detail|unix_seconds|hwnd`
+(4th field is the ancestor window HWND in decimal, or `0` if not found; optional for readers, which accept 3 or 4 fields).
 - `session_id` keeps only `[A-Za-z0-9_-]`; empty after that → nothing written.
-- `UserPromptSubmit`, `PostToolUse` → `think||t`
-- `PreToolUse` → `tool|<tool_name>|t`
-- `PermissionRequest` → `wait||t`
-- `Notification` whose `message` contains "permission" (any case) → `wait||t`; other notifications → nothing
-- `Stop` → `done||t`
+- `UserPromptSubmit`, `PostToolUse` → `think||t|hwnd`
+- `PreToolUse` → `tool|<tool_name>|t|hwnd`
+- `PermissionRequest` → `wait||t|hwnd`
+- `Notification` whose `message` contains "permission" (any case) → `wait||t|hwnd`; other notifications → nothing
+- `Stop` → `done||t|hwnd`
 - `SessionEnd` → the state file is deleted
 - any other event, malformed JSON, empty stdin → nothing written, no crash
 - env `PERCH_PROBE=1` → nothing at all (the quota probe's own claude must not count)
@@ -70,7 +71,7 @@ then up to 25 s parses: section headers are lines ending in `…MODELS` (upperca
 Writes HKCU\Software\Perch `Lang` = "tr" or "en" and exits. Default (no value) is English.
 
 ### A7 `--shot <out.png> [tr]` (auto)
-Renders 10 rows of 920×40 (sleep, tea, book, butterfly, wave, think, tool, wait, done, pet) into one PNG, using
+Renders 14 rows of 920×40 (sleep, tea, book, butterfly, wave, think, tool, wait, done, pet, yawn, bubbles, star, focus; 920×560) into one PNG, using
 `<dir>\usage.json` and `extras.json`; no window. `tr` forces Turkish. Checked by geometry, not by exact pixels (see C).
 
 ### A8 Single instance (auto, only while a Perch is already running)

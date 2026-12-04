@@ -670,11 +670,14 @@ def run_a1(h: Harness) -> None:
             assert f.exists(), f"missing state file {f.name}"
             raw = read_text_real(f).strip()
             parts = raw.split("|")
-            assert len(parts) == 3, f"expected 3 pipe fields, got {raw!r}"
+            assert len(parts) in (3, 4), f"expected 3 or 4 pipe fields, got {raw!r}"
             assert parts[0] == exp_state, f"expected state {exp_state!r} got {parts[0]!r}"
             assert parts[1] == exp_detail, f"expected detail {exp_detail!r} got {parts[1]!r}"
             ts = int(parts[2])
             assert abs(ts - now_ts) <= 2, f"timestamp {ts} not within ±2s of {int(now_ts)}"
+            if len(parts) == 4:
+                hwnd = int(parts[3])
+                assert hwnd >= 0, f"expected hwnd >= 0, got {hwnd}"
 
         def test_missing_dir() -> None:
             if state_dir.exists():
@@ -1511,7 +1514,7 @@ def run_a7_and_c(h: Harness) -> None:
 
         def test_render_en() -> str:
             w, ht, ct, _ = ensure_shot1()
-            assert (w, ht) == (920, 400), f"expected 920x400 got {w}x{ht}"
+            assert (w, ht) == (920, 560), f"expected 920x560 got {w}x{ht}"
             return f"{w}x{ht} color_type={ct}"
 
         h.run_check("A7.render_en", test_render_en)
@@ -1531,7 +1534,7 @@ def run_a7_and_c(h: Harness) -> None:
             assert r.returncode == 0, f"--shot tr exit {r.returncode}"
             assert shot_tr.exists(), "shot_tr.png not created"
             w, ht, _, _ = decode_png(shot_tr)
-            assert (w, ht) == (920, 400), f"expected 920x400 got {w}x{ht}"
+            assert (w, ht) == (920, 560), f"expected 920x560 got {w}x{ht}"
             diff = shot1.read_bytes() != shot_tr.read_bytes()
             assert diff, "Turkish shot is identical to English shot"
             return f"{w}x{ht} differs_from_en={diff}"
@@ -1542,7 +1545,7 @@ def run_a7_and_c(h: Harness) -> None:
             _, _, _, rows = ensure_shot1()
             target = (217, 119, 87)
             missing: list[int] = []
-            for row_idx in range(10):
+            for row_idx in range(14):
                 found = False
                 for y in range(row_idx * 40, (row_idx + 1) * 40):
                     if target in rows[y]:
@@ -1559,7 +1562,7 @@ def run_a7_and_c(h: Harness) -> None:
             bg = (32, 32, 32)
             # Check Claude card horizontal span at mid-row (y = row*40 + 20)
             spans: list[tuple[int, int]] = []
-            for row_idx in range(10):
+            for row_idx in range(14):
                 y = row_idx * 40 + 20
                 line = rows[y]
                 # Find contiguous non-bg block near the right edge
@@ -1584,7 +1587,7 @@ def run_a7_and_c(h: Harness) -> None:
             bar_x = 732 + 45
             got_5h: list[int] = []
             got_wk: list[int] = []
-            for row_idx in range(10):
+            for row_idx in range(14):
                 f5 = measure_bar_fill(rows, bar_x, row_idx * 40 + 13, 42)
                 fw = measure_bar_fill(rows, bar_x, row_idx * 40 + 27, 42)
                 got_5h.append(f5)

@@ -25,37 +25,42 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, SetProcessWorkingSetSize,
+};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_TAB_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX,
     TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
     TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, GW_HWNDPREV,
-    HWND_TOPMOST, IDC_ARROW, LWA_COLORKEY, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_STRING,
-    MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_COLORKEY, MA_NOACTIVATE,
+    MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::draw::{draw_scene, DrawRes, GdipGuard};
 use crate::hook::strip_bom_utf8;
 use crate::lang::{self, to_wide};
-use crate::quota::{self, Quota};
+use crate::quota::{self, Quota, QuotaSample};
 use crate::readers;
 use crate::scene::{Rgb, Scene};
-use crate::time_util::now_unix_secs;
+use crate::time_util::{format_local_reset, now_unix_secs};
 
 const WIN_W: i32 = 920;
 const TIMER_ANIM: usize = 1;
@@ -74,6 +79,108 @@ const IDM_AUTOSTART: u32 = 1003;
 const IDM_LANG_EN: u32 = 1004;
 const IDM_LANG_TR: u32 = 1005;
 const IDM_QUIT: u32 = 1006;
+const IDM_FOCUS_AUTO: u32 = 1007;
+const IDM_FOCUS_ON: u32 = 1008;
+const IDM_FOCUS_OFF: u32 = 1009;
+
+const IDLE_STREAK_BREAK_SECS: f64 = 60.0;
+const FOCUS_ON_ACTIVE_SECS: f64 = 20.0 * 60.0;
+const FOCUS_ON_PID_SECS: f64 = 10.0 * 60.0;
+const GLANCE_MAX_SECS: f64 = 30.0;
+const FOCUS_OFF_IDLE_SECS: f64 = 120.0;
+const FOCUS_OFF_SWITCH_SECS: f64 = 60.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FocusSetting {
+    Auto = 0,
+    On = 1,
+    Off = 2,
+}
+
+#[derive(Default, Debug, Clone)]
+struct DeepWorkState {
+    active_since: Option<f64>,
+    primary_pid: Option<u32>,
+    primary_since: f64,
+    away_since: Option<f64>,
+    other_pid: Option<u32>,
+    other_since: f64,
+    focus: bool,
+}
+
+/// Pure decision function for Auto ("deep work") focus mode.
+fn deep_work_step(
+    state: &mut DeepWorkState,
+    now: f64,
+    idle_secs: f64,
+    fg_pid: Option<u32>,
+) -> bool {
+    if idle_secs >= IDLE_STREAK_BREAK_SECS {
+        state.active_since = None;
+    } else if state.active_since.is_none() {
+        state.active_since = Some(now);
+    }
+
+    if let Some(pid) = fg_pid {
+        match state.primary_pid {
+            None => {
+                state.primary_pid = Some(pid);
+                state.primary_since = now;
+                state.away_since = None;
+                state.other_pid = None;
+            }
+            Some(primary) if pid == primary => {
+                if let Some(away) = state.away_since.take() {
+                    if now - away >= GLANCE_MAX_SECS {
+                        state.primary_since = now;
+                    }
+                }
+                state.other_pid = None;
+            }
+            Some(_) => {
+                let away = *state.away_since.get_or_insert(now);
+                if state.other_pid != Some(pid) {
+                    state.other_pid = Some(pid);
+                    state.other_since = now;
+                }
+                if !state.focus && now - away >= GLANCE_MAX_SECS {
+                    state.primary_pid = Some(pid);
+                    state.primary_since = state.other_since;
+                    state.away_since = None;
+                    state.other_pid = None;
+                }
+            }
+        }
+    }
+
+    if state.focus {
+        if idle_secs >= FOCUS_OFF_IDLE_SECS {
+            state.focus = false;
+        } else if let (Some(pid), Some(away)) = (fg_pid, state.away_since) {
+            if state.primary_pid != Some(pid) && now - away >= FOCUS_OFF_SWITCH_SECS {
+                state.focus = false;
+                state.primary_pid = Some(pid);
+                state.primary_since = state.other_since;
+                state.away_since = None;
+                state.other_pid = None;
+            }
+        }
+    }
+
+    if !state.focus {
+        let active_ok = state
+            .active_since
+            .is_some_and(|s| now - s >= FOCUS_ON_ACTIVE_SECS);
+        let pid_ok = state.primary_pid.is_some()
+            && state.away_since.is_none()
+            && now - state.primary_since >= FOCUS_ON_PID_SECS;
+        if active_ok && pid_ok {
+            state.focus = true;
+        }
+    }
+
+    state.focus
+}
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -120,6 +227,117 @@ fn running_any(names: &[&str]) -> bool {
         }
         CloseHandle(snap);
         found
+    }
+}
+
+fn eq_ascii_u16(wide: &[u16], ascii: &str) -> bool {
+    wide.len() == ascii.len() && wide.iter().zip(ascii.bytes()).all(|(&w, b)| w == b as u16)
+}
+
+fn idle_seconds() -> f64 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii) == 0 {
+            return 0.0;
+        }
+        GetTickCount().wrapping_sub(lii.dwTime) as f64 / 1000.0
+    }
+}
+
+fn foreground_pid(self_hwnd: HWND) -> Option<u32> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || fg == self_hwnd {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 {
+            let cls = &buf[..n as usize];
+            if eq_ascii_u16(cls, "Shell_TrayWnd")
+                || eq_ascii_u16(cls, "Progman")
+                || eq_ascii_u16(cls, "WorkerW")
+            {
+                return None;
+            }
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == 0 || pid == GetCurrentProcessId() {
+            None
+        } else {
+            Some(pid)
+        }
+    }
+}
+
+fn focus_setting_get() -> FocusSetting {
+    let subkey = to_wide("Software\\Perch");
+    let val = to_wide("Focus");
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return FocusSetting::Auto;
+        }
+        let mut ty: u32 = 0;
+        let mut data: u32 = 0;
+        let mut cb: u32 = size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            val.as_ptr(),
+            null_mut(),
+            &mut ty,
+            &mut data as *mut u32 as *mut u8,
+            &mut cb,
+        ) == ERROR_SUCCESS
+            && ty == REG_DWORD
+            && cb == size_of::<u32>() as u32;
+        RegCloseKey(hkey);
+        if !ok {
+            return FocusSetting::Auto;
+        }
+        match data {
+            1 => FocusSetting::On,
+            2 => FocusSetting::Off,
+            _ => FocusSetting::Auto,
+        }
+    }
+}
+
+fn focus_setting_set(setting: FocusSetting) {
+    let subkey = to_wide("Software\\Perch");
+    let val = to_wide("Focus");
+    let data: u32 = setting as u32;
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        ) != ERROR_SUCCESS
+        {
+            return;
+        }
+        RegSetValueExW(
+            hkey,
+            val.as_ptr(),
+            0,
+            REG_DWORD,
+            &data as *const u32 as *const u8,
+            size_of::<u32>() as u32,
+        );
+        RegCloseKey(hkey);
     }
 }
 
@@ -424,6 +642,14 @@ struct AppState {
     last_proc_scan: Option<Instant>,
     usage_seen: Option<SystemTime>,
     hook: HWINEVENTHOOK,
+    history: Vec<QuotaSample>,
+    forecast_at: Option<i64>,
+    wait_hwnd: usize,
+    wait_tip_active: bool,
+    cur_arrow: HCURSOR,
+    cur_hand: HCURSOR,
+    focus_setting: FocusSetting,
+    deep_work: DeepWorkState,
 }
 
 impl AppState {
@@ -432,10 +658,29 @@ impl AppState {
         let mut sc = Scene::new(WIN_W, seed);
         sc.q = Quota::load(&dir);
         sc.extra = Quota::load_extras(&dir);
+        let mut history = quota::load_history(&dir);
+        if let Some(ref q) = sc.q {
+            if quota::push_history(&mut history, q.at, q.su, &q.sr) {
+                quota::save_history(&dir, &history);
+            }
+        }
+        let forecast_at = quota::forecast(&history, now_unix_secs());
+        sc.forecast_hhmm = forecast_at.map(|ts| format_local_reset(ts, false));
+
+        let focus_setting = focus_setting_get();
+        let deep_work = DeepWorkState::default();
+        sc.set_focus(focus_setting == FocusSetting::On);
+
         let usage_seen = fs::metadata(dir.join("usage.json"))
             .and_then(|m| m.modified())
             .ok();
         let (tooltip, tip_cb_size) = create_tooltip(hwnd);
+        let (cur_arrow, cur_hand) = unsafe {
+            (
+                LoadCursorW(null_mut(), IDC_ARROW),
+                LoadCursorW(null_mut(), IDC_HAND),
+            )
+        };
         let hook = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_REORDER,
@@ -477,11 +722,36 @@ impl AppState {
             last_proc_scan: None,
             usage_seen,
             hook,
+            history,
+            forecast_at,
+            wait_hwnd: 0,
+            wait_tip_active: false,
+            cur_arrow,
+            cur_hand,
+            focus_setting,
+            deep_work,
+        }
+    }
+
+    fn has_wait_target(&self) -> bool {
+        self.sc.state == "wait"
+            && self.wait_hwnd != 0
+            && unsafe { IsWindow(self.wait_hwnd as HWND) != 0 }
+    }
+
+    fn update_forecast(&mut self) -> bool {
+        let nf = quota::forecast(&self.history, now_unix_secs());
+        if nf != self.forecast_at {
+            self.forecast_at = nf;
+            self.sc.forecast_hhmm = nf.map(|ts| format_local_reset(ts, false));
+            true
+        } else {
+            false
         }
     }
 
     fn startup(&mut self) {
-        self.set_anim_timer(40);
+        self.set_anim_timer(if self.sc.calm() { 110 } else { 40 });
         unsafe {
             SetTimer(self.hwnd, TIMER_WATCH, 500, None);
         }
@@ -490,9 +760,11 @@ impl AppState {
         self.refresh_quota();
         self.refresh_extras();
         self.update_tip();
-        self.sc.greet();
-        self.sc.show_extra(0, 8.0);
-        self.sc.show_extra(1, 8.0);
+        if !self.sc.focus {
+            self.sc.greet();
+            self.sc.show_extra(0, 8.0);
+            self.sc.show_extra(1, 8.0);
+        }
         unsafe {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             InvalidateRect(self.hwnd, null(), 0);
@@ -555,6 +827,11 @@ impl AppState {
         self.sc.mouse_x = lx;
         self.sc.mouse_y = ly;
         self.sc.hover = self.sc.mascot_rect().contains(lx as i32, ly as i32);
+        let wait_tip = self.sc.hover && self.has_wait_target();
+        if wait_tip != self.wait_tip_active {
+            self.wait_tip_active = wait_tip;
+            self.update_tip();
+        }
 
         let over_cards = lx >= (WIN_W - self.sc.panel()) as f32
             && lx < WIN_W as f32
@@ -584,6 +861,28 @@ impl AppState {
 
     fn watch(&mut self) {
         if lang::load() {
+            self.update_tip();
+        }
+        let now_secs = self.clock.elapsed().as_secs_f64();
+        let auto_focus = deep_work_step(
+            &mut self.deep_work,
+            now_secs,
+            idle_seconds(),
+            foreground_pid(self.hwnd),
+        );
+        let want_focus = match self.focus_setting {
+            FocusSetting::Auto => auto_focus,
+            FocusSetting::On => true,
+            FocusSetting::Off => false,
+        };
+        if want_focus != self.sc.focus {
+            self.sc.set_focus(want_focus);
+            if want_focus && !self.was_over_cards {
+                self.sc.extra_until = [0.0, 0.0];
+            }
+            self.update_tip();
+        }
+        if self.update_forecast() {
             self.update_tip();
         }
         if fullscreen_app() || spot().is_none() {
@@ -685,6 +984,8 @@ impl AppState {
     fn read_states(&mut self) {
         let mut best: Option<String> = None;
         let mut best_det = String::new();
+        let mut best_at: i64 = 0;
+        let mut best_hwnd: usize = 0;
         let mut newest: i64 = 0;
         let mut working: i32 = 0;
         let now = now_unix_secs();
@@ -705,6 +1006,10 @@ impl AppState {
                 let st_name = parts[0].trim();
                 let det = parts[1].trim();
                 let at: i64 = parts[2].trim().parse().unwrap_or(0);
+                let hwnd_val: usize = parts
+                    .get(3)
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
                 let age = now - at;
                 if age > 86_400 {
                     let _ = fs::remove_file(&p);
@@ -730,13 +1035,15 @@ impl AppState {
                     Some("think") => 1,
                     _ => 0,
                 };
-                if rank > best_rank || (rank == best_rank && at > newest) {
+                if rank > best_rank || (rank == best_rank && at > best_at) {
                     best = Some(if live {
                         st_name.to_string()
                     } else {
                         "rest".to_string()
                     });
                     best_det = det.to_string();
+                    best_at = at;
+                    best_hwnd = hwnd_val;
                 }
                 if at > newest {
                     newest = at;
@@ -773,8 +1080,13 @@ impl AppState {
         {
             next = "done";
         }
+        self.wait_hwnd = if next == "wait" { best_hwnd } else { 0 };
         self.sc.busy = working;
         self.sc.set_state(next, &best_det);
+        if self.wait_tip_active && !self.has_wait_target() {
+            self.wait_tip_active = false;
+            self.update_tip();
+        }
     }
 
     fn apply_quota(&mut self) {
@@ -785,19 +1097,26 @@ impl AppState {
         let Some(nq) = Quota::load(&self.dir) else {
             return;
         };
-        if let Some(ref o) = old {
-            if nq.su + 30 < o.su {
-                self.sc.confetti();
-                self.sc.say_text(lang::t("Quota reset!", "Kota yenilendi!"), 4.0);
-            } else if nq.su >= 90 && o.su < 90 {
-                self.sc.say_text(
-                    lang::t("Quota running low, go easy!", "Kota azaldı, idareli!"),
-                    4.0,
-                );
-            } else {
-                self.compare(0, Some(o), Some(&nq));
+        if !self.sc.focus {
+            if let Some(ref o) = old {
+                if nq.su + 30 < o.su {
+                    self.sc.confetti();
+                    self.sc
+                        .say_text(lang::t("Quota reset!", "Kota yenilendi!"), 4.0);
+                } else if nq.su >= 90 && o.su < 90 {
+                    self.sc.say_text(
+                        lang::t("Quota running low, go easy!", "Kota azaldı, idareli!"),
+                        4.0,
+                    );
+                } else {
+                    self.compare(0, Some(o), Some(&nq));
+                }
             }
         }
+        if quota::push_history(&mut self.history, nq.at, nq.su, &nq.sr) {
+            quota::save_history(&self.dir, &self.history);
+        }
+        self.update_forecast();
         self.sc.q = Some(nq);
     }
 
@@ -911,64 +1230,95 @@ impl AppState {
         if self.tooltip.is_null() {
             return;
         }
-        let long_name = ["Claude", "Gemini (Antigravity)", "DeepSeek (OpenCode Go)"];
-        let all = [
-            self.sc.q.as_ref(),
-            self.sc.extra[0].as_ref(),
-            self.sc.extra[1].as_ref(),
-        ];
-        let fmt_row = |u: i32, rs: &str| -> String {
-            if u < 0 {
-                "—".to_string()
-            } else {
-                let mut s = format!("{}{}", lang::pct(100 - u), lang::t(" left", " kaldı"));
-                if !rs.is_empty() {
-                    s.push_str(&format!(" ({})", lang::months(rs)));
-                }
-                s
-            }
-        };
-        let mut lines: Vec<String> = Vec::new();
-        for i in 0..3 {
-            let Some(q) = all[i] else {
-                if i == 0 {
-                    lines.push(
-                        lang::t("Claude: quota could not be read", "Claude: kota okunamadı")
-                            .to_string(),
-                    );
-                }
-                continue;
-            };
-            lines.push(format!(
-                "{}  ·  {}{}  ·  {}{}",
-                long_name[i],
-                lang::t("5 hours: ", "5 saat: "),
-                fmt_row(q.su, &q.sr),
-                lang::t("week: ", "hafta: "),
-                fmt_row(q.wu, &q.wr)
-            ));
-            if let Some(ref pool) = q.pool {
-                lines.push(format!(
-                    "    {}  ·  {}{}  ·  {}{}",
-                    lang::t("Antigravity Claude/GPT pool", "Antigravity Claude/GPT havuzu"),
-                    lang::t("5 hours: ", "5 saat: "),
-                    fmt_row(pool.su, &pool.sr),
-                    lang::t("week: ", "hafta: "),
-                    fmt_row(pool.wu, &pool.wr)
-                ));
-            }
-            if !q.note.is_empty() {
-                lines.push(format!("    {}", q.note));
-            }
-        }
-        lines.push(
+        let text = if self.wait_tip_active {
             lang::t(
-                "Click Claude: pet it · Hover the quota: see all · Click it: refresh all",
-                "Claude'a tıkla: sev · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile",
+                "Click to open the waiting session",
+                "Bekleyen oturumu açmak için tıkla",
             )
-            .to_string(),
-        );
-        let text = lines.join("\r\n");
+            .to_string()
+        } else {
+            let long_name = ["Claude", "Gemini (Antigravity)", "DeepSeek (OpenCode Go)"];
+            let all = [
+                self.sc.q.as_ref(),
+                self.sc.extra[0].as_ref(),
+                self.sc.extra[1].as_ref(),
+            ];
+            let fmt_row = |u: i32, rs: &str| -> String {
+                if u < 0 {
+                    "—".to_string()
+                } else {
+                    let mut s = format!("{}{}", lang::pct(100 - u), lang::t(" left", " kaldı"));
+                    if !rs.is_empty() {
+                        s.push_str(&format!(" ({})", lang::months(rs)));
+                    }
+                    s
+                }
+            };
+            let mut lines: Vec<String> = Vec::new();
+            if self.sc.focus {
+                let focus_line = match self.focus_setting {
+                    FocusSetting::On => lang::t("Focus mode", "Odak modu"),
+                    _ => lang::t("Deep work, keeping quiet", "Derin çalışma, sessizim"),
+                };
+                lines.push(focus_line.to_string());
+            }
+            for i in 0..3 {
+                let Some(q) = all[i] else {
+                    if i == 0 {
+                        lines.push(
+                            lang::t("Claude: quota could not be read", "Claude: kota okunamadı")
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                };
+                lines.push(format!(
+                    "{}  ·  {}{}  ·  {}{}",
+                    long_name[i],
+                    lang::t("5 hours: ", "5 saat: "),
+                    fmt_row(q.su, &q.sr),
+                    lang::t("week: ", "hafta: "),
+                    fmt_row(q.wu, &q.wr)
+                ));
+                if i == 0 {
+                    if let Some(ref hhmm) = self.sc.forecast_hhmm {
+                        let line = if lang::is_tr() {
+                            format!(
+                                "    Bu hızla 5s kota ~{}'ta biter (yenilenme {})",
+                                hhmm, q.sr
+                            )
+                        } else {
+                            format!(
+                                "    At this pace the 5h quota runs out ~{} (resets {})",
+                                hhmm, q.sr
+                            )
+                        };
+                        lines.push(line);
+                    }
+                }
+                if let Some(ref pool) = q.pool {
+                    lines.push(format!(
+                        "    {}  ·  {}{}  ·  {}{}",
+                        lang::t("Antigravity Claude/GPT pool", "Antigravity Claude/GPT havuzu"),
+                        lang::t("5 hours: ", "5 saat: "),
+                        fmt_row(pool.su, &pool.sr),
+                        lang::t("week: ", "hafta: "),
+                        fmt_row(pool.wu, &pool.wr)
+                    ));
+                }
+                if !q.note.is_empty() {
+                    lines.push(format!("    {}", q.note));
+                }
+            }
+            lines.push(
+                lang::t(
+                    "Click Claude: pet it · Hover the quota: see all · Click it: refresh all",
+                    "Claude'a tıkla: sev · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile",
+                )
+                .to_string(),
+            );
+            lines.join("\r\n")
+        };
         let mut wtext = to_wide(&text);
         let mut ti: TTTOOLINFOW = unsafe { std::mem::zeroed() };
         ti.cbSize = self.tip_cb_size;
@@ -989,10 +1339,14 @@ impl AppState {
     fn show_context_menu(&mut self) {
         unsafe {
             let menu = CreatePopupMenu();
+            let focus_sub = CreatePopupMenu();
             let lang_sub = CreatePopupMenu();
-            if menu.is_null() || lang_sub.is_null() {
+            if menu.is_null() || focus_sub.is_null() || lang_sub.is_null() {
                 if !menu.is_null() {
                     DestroyMenu(menu);
+                }
+                if !focus_sub.is_null() {
+                    DestroyMenu(focus_sub);
                 }
                 if !lang_sub.is_null() {
                     DestroyMenu(lang_sub);
@@ -1001,6 +1355,37 @@ impl AppState {
             }
             let tr = lang::is_tr();
             let auto = auto_start_get();
+
+            AppendMenuW(
+                focus_sub,
+                MF_STRING,
+                IDM_FOCUS_AUTO as usize,
+                to_wide(lang::t("Auto", "Otomatik")).as_ptr(),
+            );
+            AppendMenuW(
+                focus_sub,
+                MF_STRING,
+                IDM_FOCUS_ON as usize,
+                to_wide(lang::t("On", "Açık")).as_ptr(),
+            );
+            AppendMenuW(
+                focus_sub,
+                MF_STRING,
+                IDM_FOCUS_OFF as usize,
+                to_wide(lang::t("Off", "Kapalı")).as_ptr(),
+            );
+            let checked_focus = match self.focus_setting {
+                FocusSetting::Auto => IDM_FOCUS_AUTO,
+                FocusSetting::On => IDM_FOCUS_ON,
+                FocusSetting::Off => IDM_FOCUS_OFF,
+            };
+            CheckMenuRadioItem(
+                focus_sub,
+                IDM_FOCUS_AUTO,
+                IDM_FOCUS_OFF,
+                checked_focus,
+                MF_BYCOMMAND,
+            );
 
             AppendMenuW(
                 lang_sub,
@@ -1026,6 +1411,12 @@ impl AppState {
                 MF_STRING,
                 IDM_TEA as usize,
                 to_wide(lang::t("Tea break", "Çay molası ver")).as_ptr(),
+            );
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                focus_sub as usize,
+                to_wide(lang::t("Focus mode", "Odak modu")).as_ptr(),
             );
             AppendMenuW(
                 menu,
@@ -1065,7 +1456,30 @@ impl AppState {
                     self.refresh_quota();
                     self.refresh_extras();
                 }
-                IDM_TEA => self.sc.force_act("tea", 12.0),
+                IDM_TEA => {
+                    if !self.sc.focus {
+                        self.sc.force_act("tea", 12.0);
+                    }
+                }
+                IDM_FOCUS_AUTO | IDM_FOCUS_ON | IDM_FOCUS_OFF => {
+                    let next_setting = match cmd {
+                        IDM_FOCUS_ON => FocusSetting::On,
+                        IDM_FOCUS_OFF => FocusSetting::Off,
+                        _ => FocusSetting::Auto,
+                    };
+                    self.focus_setting = next_setting;
+                    focus_setting_set(next_setting);
+                    let want_focus = match next_setting {
+                        FocusSetting::Auto => self.deep_work.focus,
+                        FocusSetting::On => true,
+                        FocusSetting::Off => false,
+                    };
+                    self.sc.set_focus(want_focus);
+                    if want_focus && !self.was_over_cards {
+                        self.sc.extra_until = [0.0, 0.0];
+                    }
+                    self.update_tip();
+                }
                 IDM_AUTOSTART => auto_start_set(!auto),
                 IDM_LANG_EN => {
                     lang::save(false);
@@ -1092,7 +1506,17 @@ impl AppState {
             self.sc.show_extra(0, 10.0);
             self.sc.show_extra(1, 10.0);
         } else if self.sc.mascot_rect().contains(x, y) {
-            self.sc.pet();
+            if self.has_wait_target() {
+                let target = self.wait_hwnd as HWND;
+                unsafe {
+                    if IsIconic(target) != 0 {
+                        ShowWindow(target, SW_RESTORE);
+                    }
+                    SetForegroundWindow(target);
+                }
+            } else {
+                self.sc.pet();
+            }
         } else {
             self.sc.walk_to(x as f32);
         }
@@ -1203,6 +1627,21 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_ERASEBKGND => return 1,
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                    let mut pt = std::mem::zeroed();
+                    GetCursorPos(&mut pt);
+                    let lx = pt.x - app.win_x;
+                    let ly = pt.y - app.win_y;
+                    let cur = if app.has_wait_target() && app.sc.mascot_rect().contains(lx, ly) {
+                        app.cur_hand
+                    } else {
+                        app.cur_arrow
+                    };
+                    SetCursor(cur);
+                    return 1;
+                }
+            }
             WM_LBUTTONUP => {
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -1296,4 +1735,98 @@ pub fn run(dir: PathBuf) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_on_after_20_min_active_and_10_min_same_pid() {
+        let mut st = DeepWorkState::default();
+        // Start active on PID 100
+        assert!(!deep_work_step(&mut st, 0.0, 0.0, Some(100)));
+        // 10 min: same PID OK, active streak not yet 20 min
+        assert!(!deep_work_step(&mut st, 600.0, 5.0, Some(100)));
+        // 19m59s: still off
+        assert!(!deep_work_step(&mut st, 1199.0, 10.0, Some(100)));
+        // 20 min active + >= 10 min same PID: turns on
+        assert!(deep_work_step(&mut st, 1200.0, 0.0, Some(100)));
+
+        // Also check when active streak hits 20 min before same PID hits 10 min
+        let mut st2 = DeepWorkState::default();
+        assert!(!deep_work_step(&mut st2, 0.0, 0.0, Some(100)));
+        // Switch to PID 200 at 15 min and stay > 30 s so PID 200 becomes primary at t=900
+        assert!(!deep_work_step(&mut st2, 900.0, 0.0, Some(200)));
+        assert!(!deep_work_step(&mut st2, 935.0, 0.0, Some(200)));
+        // At 20 min active, only 5 min on PID 200 -> still off
+        assert!(!deep_work_step(&mut st2, 1200.0, 0.0, Some(200)));
+        // At 24m59s active, 9m59s on PID 200 -> still off
+        assert!(!deep_work_step(&mut st2, 1499.0, 0.0, Some(200)));
+        // At 25 min active, 10 min on PID 200 -> turns on
+        assert!(deep_work_step(&mut st2, 1500.0, 0.0, Some(200)));
+    }
+
+    #[test]
+    fn alt_tab_glance_does_not_reset_pid_streak() {
+        let mut st = DeepWorkState::default();
+        // Active from t=0 on PID 100, switch to PID 200 at t=600 (becomes primary at 630 with since=600)
+        assert!(!deep_work_step(&mut st, 0.0, 0.0, Some(100)));
+        assert!(!deep_work_step(&mut st, 600.0, 0.0, Some(200)));
+        assert!(!deep_work_step(&mut st, 630.0, 0.0, Some(200)));
+        // Quick alt-tab glance to PID 300 for 25 s (< 30 s) then back to PID 200
+        assert!(!deep_work_step(&mut st, 1100.0, 0.0, Some(300)));
+        assert!(!deep_work_step(&mut st, 1125.0, 0.0, Some(200)));
+        // At t=1200 (20 min active, 10 min on PID 200 since t=600): turns on!
+        assert!(deep_work_step(&mut st, 1200.0, 0.0, Some(200)));
+
+        // Contrast: a 35 s switch (>= 30 s) DOES reset the PID streak
+        let mut st2 = DeepWorkState::default();
+        assert!(!deep_work_step(&mut st2, 0.0, 0.0, Some(100)));
+        assert!(!deep_work_step(&mut st2, 600.0, 0.0, Some(200)));
+        assert!(!deep_work_step(&mut st2, 630.0, 0.0, Some(200)));
+        assert!(!deep_work_step(&mut st2, 1100.0, 0.0, Some(300)));
+        assert!(!deep_work_step(&mut st2, 1135.0, 0.0, Some(200)));
+        assert!(!deep_work_step(&mut st2, 1200.0, 0.0, Some(200)));
+    }
+
+    #[test]
+    fn idle_2_min_turns_off_focus() {
+        let mut st = DeepWorkState::default();
+        assert!(!deep_work_step(&mut st, 0.0, 0.0, Some(100)));
+        assert!(deep_work_step(&mut st, 1200.0, 0.0, Some(100)));
+
+        // Idle 60 s breaks active streak, but focus stays on until 120 s idle
+        assert!(deep_work_step(&mut st, 1260.0, 60.0, Some(100)));
+        assert!(deep_work_step(&mut st, 1319.0, 119.0, Some(100)));
+        // Idle 120 s turns focus off
+        assert!(!deep_work_step(&mut st, 1320.0, 120.0, Some(100)));
+        // Returning immediately does not turn focus back on until a new 20 min streak
+        assert!(!deep_work_step(&mut st, 1325.0, 0.0, Some(100)));
+        assert!(!deep_work_step(&mut st, 2524.0, 0.0, Some(100)));
+        assert!(deep_work_step(&mut st, 2525.0, 0.0, Some(100)));
+    }
+
+    #[test]
+    fn app_switch_for_60_secs_turns_off_focus() {
+        let mut st = DeepWorkState::default();
+        assert!(!deep_work_step(&mut st, 0.0, 0.0, Some(100)));
+        assert!(deep_work_step(&mut st, 1200.0, 0.0, Some(100)));
+
+        // Ignored foreground windows (Perch/taskbar/desktop -> None) do not turn focus off
+        assert!(deep_work_step(&mut st, 1300.0, 0.0, None));
+
+        // Glance away for 20 s and back keeps focus on
+        assert!(deep_work_step(&mut st, 1350.0, 0.0, Some(200)));
+        assert!(deep_work_step(&mut st, 1370.0, 0.0, Some(100)));
+
+        // Switch to PID 200: stays on at 59 s, turns off at 60 s
+        assert!(deep_work_step(&mut st, 1400.0, 0.0, Some(200)));
+        assert!(deep_work_step(&mut st, 1459.0, 0.0, Some(200)));
+        assert!(!deep_work_step(&mut st, 1460.0, 0.0, Some(200)));
+
+        // Staying in PID 200 until 10 min from t=1400 re-enters focus (active streak still >= 20 min)
+        assert!(!deep_work_step(&mut st, 1999.0, 0.0, Some(200)));
+        assert!(deep_work_step(&mut st, 2000.0, 0.0, Some(200)));
+    }
 }

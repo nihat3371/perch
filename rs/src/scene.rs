@@ -218,6 +218,14 @@ impl NetRandom {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    Rect,
+    Char(&'static str),
+    Bubble,
+    Pop,
+}
+
 pub struct Particle {
     pub x: f32,
     pub y: f32,
@@ -227,8 +235,9 @@ pub struct Particle {
     pub max: f32,
     pub size: f32,
     pub c: Rgb,
-    pub ch: Option<&'static str>,
+    pub kind: PartKind,
     pub fall: bool,
+    pub wobble: f32,
 }
 
 pub struct DropBadge {
@@ -268,8 +277,14 @@ pub struct Scene {
     pub busy: i32,
     pub q: Option<Quota>,
     pub extra: [Option<Quota>; 2],
+    pub forecast_hhmm: Option<String>,
     pub refreshing: bool,
     pub extra_refreshing: bool,
+    pub focus: bool,
+    pub yawn_to_sleep: bool,
+    pub bubbles_left: u8,
+    pub next_bubble: f64,
+    pub star_x: f32,
     pub drops: Vec<DropBadge>,
     pub has_mouse: bool,
     pub hover: bool,
@@ -318,8 +333,14 @@ impl Scene {
             busy: 0,
             q: None,
             extra: [None, None],
+            forecast_hhmm: None,
             refreshing: false,
             extra_refreshing: false,
+            focus: false,
+            yawn_to_sleep: false,
+            bubbles_left: 0,
+            next_bubble: 0.0,
+            star_x: 100.0,
             drops: Vec::new(),
             has_mouse: false,
             hover: false,
@@ -385,11 +406,37 @@ impl Scene {
     }
 
     pub fn calm(&self) -> bool {
-        self.state == "sleep"
+        let still = if self.focus {
+            !matches!(self.state.as_str(), "think" | "tool" | "wait")
+        } else {
+            self.state == "sleep" && !self.yawn_to_sleep
+        };
+        still
             && self.parts.is_empty()
-            && self.say.is_none()
+            && (self.focus || self.say.is_none())
             && self.vis[0] == 0.0
             && self.vis[1] == 0.0
+    }
+
+    pub fn set_focus(&mut self, on: bool) {
+        if on == self.focus {
+            return;
+        }
+        self.focus = on;
+        if on {
+            self.yawn_to_sleep = false;
+            self.bubbles_left = 0;
+            self.drops.clear();
+            self.say = None;
+            if matches!(self.state.as_str(), "idle" | "sleep" | "tool" | "done") {
+                self.act = "focus".to_string();
+            }
+        } else if self.state == "sleep" {
+            self.act = "sleep".to_string();
+        } else if self.state == "idle" {
+            self.act = "stand".to_string();
+            self.act_until = self.t + 2.0;
+        }
     }
 
     pub fn mascot_rect(&self) -> RectI {
@@ -404,10 +451,22 @@ impl Scene {
     pub fn set_state(&mut self, st: &str, det: &str) {
         if st == "done" && self.state != "done" {
             self.done_at = self.t;
-            self.confetti();
+            if !self.focus {
+                self.confetti();
+            }
+        }
+        if st == "sleep" && self.state == "idle" && !self.focus {
+            self.state = "sleep".to_string();
+            self.detail = det.to_string();
+            self.yawn_to_sleep = true;
+            self.force_act("yawn", 1.5);
+            return;
+        }
+        if st != "sleep" {
+            self.yawn_to_sleep = false;
         }
         if st == "idle" && self.state != "idle" {
-            self.act = "stand".to_string();
+            self.act = if self.focus { "focus" } else { "stand" }.to_string();
             self.act_until = self.t + 3.0;
         }
         if st == "wait" && self.state != "wait" {
@@ -454,15 +513,22 @@ impl Scene {
             };
             self.bf_y = 12.0;
             self.bf_phase = 0.0;
+        } else if act == "bubbles" {
+            self.bubbles_left = 3 + self.rnd.next_max(3) as u8;
+            self.next_bubble = self.t + 0.25;
+        } else if act == "star" {
+            let max_x = (self.width - self.panel() - 125).max(16) as f32;
+            self.star_x = ((self.mx as f32) - 25.0).clamp(16.0, max_x);
         }
     }
 
     pub fn walk_to(&mut self, x: f32) {
-        if self.state != "idle" && self.state != "sleep" {
+        if self.focus || (self.state != "idle" && self.state != "sleep") {
             return;
         }
         if self.state == "sleep" {
             self.state = "idle".to_string();
+            self.yawn_to_sleep = false;
             self.say_text(lang::t("Huh? I'm up!", "Hı? Uyandım!"), 2.0);
         }
         self.tx = clamp_f32(x as f64 - (SW as f64) / 2.0, self.lo() as f64, self.hi() as f64) as f64;
@@ -482,8 +548,9 @@ impl Scene {
                 max: 1.6,
                 size: 8.0,
                 c: Rgb::new(240, 90, 120),
-                ch: Some("♥"),
+                kind: PartKind::Char("♥"),
                 fall: false,
+                wobble: 0.0,
             });
         }
         let lines = pet_lines();
@@ -492,6 +559,9 @@ impl Scene {
     }
 
     pub fn confetti(&mut self) {
+        if self.focus {
+            return;
+        }
         for _ in 0..26 {
             let dx = (self.rnd.next_double() * 30.0 - 15.0) as f32;
             let vx = (self.rnd.next_double() * 120.0 - 60.0) as f32;
@@ -507,13 +577,17 @@ impl Scene {
                 max: 2.2,
                 size: sz,
                 c,
-                ch: None,
+                kind: PartKind::Rect,
                 fall: true,
+                wobble: 0.0,
             });
         }
     }
 
     pub fn drop_badge(&mut self, card: usize, row: usize, amount: i32) {
+        if self.focus {
+            return;
+        }
         self.drops.retain(|d| !(d.card == card && d.row == row));
         self.drops.push(DropBadge {
             card,
@@ -543,11 +617,15 @@ impl Scene {
     }
 
     fn pick_act(&mut self) {
-        const ACTS: [&str; 12] = [
+        const ACTS: [&str; 14] = [
             "walk", "walk", "walk", "stand", "stand", "tea", "tea", "book", "wave", "stretch",
-            "butterfly", "look",
+            "butterfly", "look", "yawn", "bubbles",
         ];
-        let mut a = ACTS[self.rnd.next_max(ACTS.len())];
+        let mut a = if self.night() && self.rnd.next_max(10) == 0 {
+            "star"
+        } else {
+            ACTS[self.rnd.next_max(ACTS.len())]
+        };
         if a == "wave" && !self.has_mouse {
             a = "stand";
         }
@@ -556,6 +634,9 @@ impl Scene {
             "tea" | "book" => 9.0 + self.rnd.next_double() * 6.0,
             "butterfly" => 14.0,
             "wave" | "stretch" => 2.5,
+            "yawn" => 1.5,
+            "bubbles" => 4.0,
+            "star" => 2.4,
             _ => 4.0 + self.rnd.next_double() * 5.0,
         };
         self.force_act(a, dur);
@@ -572,21 +653,55 @@ impl Scene {
     pub fn step(&mut self, dt: f64) {
         self.t += dt;
         let dtf = dt as f32;
+        let mut popped: Vec<(f32, f32, f32)> = Vec::new();
         let mut i = self.parts.len();
         while i > 0 {
             i -= 1;
             let p = &mut self.parts[i];
             p.life -= dtf;
-            if p.fall {
-                p.vy += 160.0 * dtf;
-            } else {
-                p.vx *= 0.97;
+            match p.kind {
+                PartKind::Bubble => {
+                    p.wobble += dtf * 4.5;
+                    p.x += (p.vx + p.wobble.sin() * 6.0) * dtf;
+                    p.y += p.vy * dtf;
+                    if p.life <= 0.0 {
+                        popped.push((p.x, p.y, p.size));
+                        self.parts.remove(i);
+                    }
+                }
+                PartKind::Pop => {
+                    if p.life <= 0.0 {
+                        self.parts.remove(i);
+                    }
+                }
+                PartKind::Rect | PartKind::Char(_) => {
+                    if p.fall {
+                        p.vy += 160.0 * dtf;
+                    } else {
+                        p.vx *= 0.97;
+                    }
+                    p.x += p.vx * dtf;
+                    p.y += p.vy * dtf;
+                    if p.life <= 0.0 {
+                        self.parts.remove(i);
+                    }
+                }
             }
-            p.x += p.vx * dtf;
-            p.y += p.vy * dtf;
-            if p.life <= 0.0 {
-                self.parts.remove(i);
-            }
+        }
+        for (px, py, psz) in popped {
+            self.parts.push(Particle {
+                x: px,
+                y: py,
+                vx: 0.0,
+                vy: 0.0,
+                life: 0.24,
+                max: 0.24,
+                size: psz,
+                c: Rgb::new(225, 242, 255),
+                kind: PartKind::Pop,
+                fall: false,
+                wobble: 0.0,
+            });
         }
         if self.say.is_some() && self.t > self.say_until {
             self.say = None;
@@ -612,7 +727,8 @@ impl Scene {
             self.tx = hi;
         }
 
-        if self.has_mouse
+        if !self.focus
+            && self.has_mouse
             && !self.was_near
             && self.t - self.away_since > 25.0
             && self.state == "idle"
@@ -628,13 +744,17 @@ impl Scene {
 
         match self.state.as_str() {
             "tool" => {
-                if (self.tx - self.mx).abs() < 2.0 {
-                    let lo = self.lo() as f64;
-                    let hi = self.hi() as f64;
-                    self.tx = lo + self.rnd.next_double() * (hi - lo);
+                if self.focus {
+                    self.act = "focus".to_string();
+                } else {
+                    if (self.tx - self.mx).abs() < 2.0 {
+                        let lo = self.lo() as f64;
+                        let hi = self.hi() as f64;
+                        self.tx = lo + self.rnd.next_double() * (hi - lo);
+                    }
+                    self.move_to(75.0 * dt);
+                    self.act = "run".to_string();
                 }
-                self.move_to(75.0 * dt);
-                self.act = "run".to_string();
             }
             "think" => {
                 self.act = "think".to_string();
@@ -643,15 +763,30 @@ impl Scene {
                 self.act = "wait".to_string();
             }
             "done" => {
-                self.act = "cheer".to_string();
+                self.act = if self.focus { "focus" } else { "cheer" }.to_string();
             }
             "sleep" => {
-                self.act = "sleep".to_string();
+                if self.focus {
+                    self.act = "focus".to_string();
+                } else if self.yawn_to_sleep {
+                    if self.t >= self.act_until {
+                        self.yawn_to_sleep = false;
+                        self.act = "sleep".to_string();
+                    } else {
+                        self.act = "yawn".to_string();
+                    }
+                } else {
+                    self.act = "sleep".to_string();
+                }
             }
             _ => {
+                if self.focus {
+                    self.act = "focus".to_string();
+                    return;
+                }
                 if matches!(
                     self.act.as_str(),
-                    "run" | "think" | "wait" | "cheer" | "sleep"
+                    "run" | "think" | "wait" | "cheer" | "sleep" | "focus"
                 ) {
                     self.act = "stand".to_string();
                     self.act_until = self.t + 2.0;
@@ -678,8 +813,35 @@ impl Scene {
                     if self.bf_x < -10.0 || self.bf_x > (self.width - self.panel()) as f32 {
                         self.act_until = self.t;
                     }
+                } else if self.act == "bubbles"
+                    && self.bubbles_left > 0
+                    && self.t >= self.next_bubble
+                {
+                    let life = (1.0 + self.rnd.next_double() * 1.5) as f32;
+                    let sz = (4 + self.rnd.next_max(3)) as f32;
+                    let vx = (12.0 + self.rnd.next_double() * 14.0) as f32;
+                    let vy = -(7.0 + self.rnd.next_double() * 7.0) as f32;
+                    let wob = (self.rnd.next_double() * 6.28) as f32;
+                    self.parts.push(Particle {
+                        x: self.mx as f32 + 13.5 * (S as f32),
+                        y: (self.height - 7 * S - 5) as f32 + 5.0,
+                        vx,
+                        vy,
+                        life,
+                        max: life,
+                        size: sz,
+                        c: Rgb::new(195, 232, 255),
+                        kind: PartKind::Bubble,
+                        fall: false,
+                        wobble: wob,
+                    });
+                    self.bubbles_left -= 1;
+                    self.next_bubble = self.t + 0.45 + self.rnd.next_double() * 0.35;
                 }
-                if self.t > self.next_say && self.say.is_none() && self.act != "stretch" {
+                if self.t > self.next_say
+                    && self.say.is_none()
+                    && !matches!(self.act.as_str(), "stretch" | "yawn" | "star")
+                {
                     let use_full = self.q.as_ref().is_some_and(|q| q.su == 0)
                         && self.rnd.next_max(2) == 0;
                     let line = if use_full {

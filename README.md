@@ -11,12 +11,14 @@ It shows what Claude Code is doing right now. While Claude thinks, it shows the 
 ## What it does
 
 - Reads Claude Code hook events, so every session counts: the terminal, the desktop app, the IDE plugins. If two sessions work at once, it shows `×2`.
-- When idle it keeps itself busy: walks around, drinks tea, reads a book, chases a butterfly, says something now and then. Its eyes follow your mouse.
-- Click it to pet it. Hover the quota card to see all quotas, click it to refresh them.
+- When idle it keeps itself busy: walks around, drinks tea, reads a book, chases a butterfly, blows soap bubbles, yawns before a nap, makes a wish on a shooting star at night, says something now and then. Its eyes follow your mouse.
+- When a session waits for your permission, Perch jumps and waves. Click it then and that session's window comes to the front. Otherwise a click pets it. Hover the quota card to see all quotas, click it to refresh them.
 - The bars show what is left: full when the window is fresh, shrinking as you spend. Next to each bar is a live countdown to its reset (`2h 15m`, `3d 4h`). A full bar shines, so you know it is time to put it to work. When a quota changes, the card flashes and shows how much went or came back (`−2`, `+5`). When the 5-hour window resets, confetti.
+- If you are burning through the 5-hour quota fast enough to run out before it resets, the countdown turns into a yellow `out ~16:40`. It uses only the readings Perch already has.
+- Focus mode (right click → *Focus mode*: Auto, On, Off). On Auto, after about 20 minutes of steady work in the same app Perch puts on headphones and keeps quiet: no walking, no chatter, no confetti. It still tells you when a session needs permission. It switches off after 2 minutes away or a minute in another app.
 - Stars come out at night.
 - It hides while a full-screen app is in front, so it never sits on top of a video.
-- About 4 MB of private memory and under 1% of one CPU core, in a single 420 KB exe written in Rust. It slows down while asleep and stops drawing while hidden.
+- About 4 MB of private memory and under 1% of one CPU core, in a single 440 KB exe written in Rust. It slows down while asleep and stops drawing while hidden.
 
 The UI is in English. Turkish is under right click → *Language*, or run `Perch.exe --lang tr` once.
 
@@ -54,7 +56,7 @@ Needs Windows 10 (1809 or later) or 11 and the Claude Code CLI at `~/.local/bin/
 "statusLine": { "type": "command", "command": "\"C:/path/to/perch/Perch.exe\" --status", "padding": 0 }
 ```
 
-5. Run `Perch.exe`. Right click it for *Start with Windows*, *Language*, a tea break, or *Quit*.
+5. Run `Perch.exe`. Right click it for *Start with Windows*, *Language*, *Focus mode*, a tea break, or *Quit*.
 
 ## Notes
 

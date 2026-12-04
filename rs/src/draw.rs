@@ -8,15 +8,15 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateLineBrushFromRect, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawArc, GdipDrawLines, GdipDrawPath,
-    GdipDrawString, GdipEndContainer, GdipFillEllipse, GdipFillPath, GdipFillPolygon2,
-    GdipFillRectangle, GdipGetImageGraphicsContext, GdipGraphicsClear, GdipMeasureString,
-    GdipRestoreGraphics, GdipSaveGraphics, GdipSaveImageToFile, GdipSetClipPath, GdipSetClipRect,
-    GdipSetLinePresetBlend, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GdipTranslateWorldTransform,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont,
-    GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen, GpSolidFill,
-    GpStringFormat, LinearGradientModeHorizontal, MatrixOrderPrepend, PointF, RectF,
+    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawArc, GdipDrawEllipse, GdipDrawLines,
+    GdipDrawPath, GdipDrawString, GdipEndContainer, GdipFillEllipse, GdipFillPath,
+    GdipFillPolygon2, GdipFillRectangle, GdipGetImageGraphicsContext, GdipGraphicsClear,
+    GdipMeasureString, GdipRestoreGraphics, GdipSaveGraphics, GdipSaveImageToFile,
+    GdipSetClipPath, GdipSetClipRect, GdipSetLinePresetBlend, GdipSetSmoothingMode,
+    GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint,
+    GdipTranslateWorldTransform, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
+    GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen,
+    GpSolidFill, GpStringFormat, LinearGradientModeHorizontal, MatrixOrderPrepend, PointF, RectF,
     SmoothingModeAntiAlias, SmoothingModeNone, StringAlignmentCenter, StringAlignmentFar,
     TextRenderingHintClearTypeGridFit, UnitPoint, UnitWorld, WrapModeTile,
 };
@@ -24,7 +24,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use crate::lang::{self, to_wide};
 use crate::quota::{self, Quota};
 use crate::scene::{
-    clamp_f32, ease, think_words, tool_text, Rgb, Scene, BODY, EYE, LEG, S, SPIN, SW,
+    clamp_f32, ease, think_words, tool_text, PartKind, Rgb, Scene, BODY, EYE, LEG, S, SPIN, SW,
 };
 
 // Standard GDI+ PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
@@ -320,6 +320,34 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
         }
     }
 
+    // shooting star (night idle act)
+    if sc.act == "star" {
+        let el = t - sc.act_start;
+        if (0.0..=0.65).contains(&el) {
+            let p = (el / 0.65) as f32;
+            let hx = sc.star_x + p * 96.0;
+            let hy = 3.0 + p * 11.0;
+            let fade = if p < 0.12 {
+                p / 0.12
+            } else if p > 0.82 {
+                (1.0 - p) / 0.18
+            } else {
+                1.0
+            };
+            // fading 13 px diagonal tail
+            for k in 1..=13 {
+                let frac = 1.0 - (k as f32) / 14.0;
+                let a = (235.0 * frac * fade) as u8;
+                let tx = hx - (k as f32) * 1.1;
+                let ty = hy - (k as f32) * 0.22;
+                fill_rect_color(g, argb4(a, 225, 238, 255), tx, ty, 1.0, 1.0);
+            }
+            // bright head
+            let ha = (255.0 * fade) as u8;
+            fill_rect_color(g, argb4(ha, 255, 252, 220), hx, hy, 2.0, 2.0);
+        }
+    }
+
     // pose
     let ox = sc.mx as f32;
     let mut hop = 0.0f32;
@@ -331,12 +359,19 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
     let mut legs = true;
     let blush = sc.hover || since_pet < 2.0;
     let mut prop: Option<&str> = None;
+    let mut yawn_mouth: u8 = 0;
+    let mut blow_mouth = false;
+    let mut wish_sparkle = false;
 
     match sc.act.as_str() {
         "sleep" => {
             arms = "tuck";
             eyes = "closed";
             legs = false;
+        }
+        "focus" => {
+            arms = "side";
+            eyes = "open";
         }
         "run" => {
             walk_legs = true;
@@ -351,7 +386,13 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
         "think" => {
             edx = 2.0;
             edy = -1.0;
-            hop = if (t * 4.0).sin() > 0.0 { 1.0 } else { 0.0 };
+            hop = if sc.focus {
+                0.0
+            } else if (t * 4.0).sin() > 0.0 {
+                1.0
+            } else {
+                0.0
+            };
         }
         "wait" => {
             arms = "up";
@@ -374,6 +415,37 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
             arms = "up";
             eyes = "closed";
             hop = -1.0;
+        }
+        "yawn" => {
+            let el = t - sc.act_start;
+            if el < 1.3 {
+                hop = 1.0;
+                eyes = "happy";
+                yawn_mouth = if el > 0.08 && el < 1.25 { 2 } else { 1 };
+            } else {
+                eyes = "closed";
+                arms = "tuck";
+            }
+        }
+        "bubbles" => {
+            prop = Some("wand");
+            edx = 2.0;
+            if t - sc.act_start < 2.6 {
+                blow_mouth = true;
+            }
+        }
+        "star" => {
+            let el = t - sc.act_start;
+            if el < 0.95 {
+                edy = -1.5;
+                let p = (el / 0.65).min(1.0) as f32;
+                let sx = sc.star_x + p * 96.0;
+                edx = clamp_f32((sx as f64 - (sc.mx + (SW as f64) / 2.0)) / 30.0, -2.0, 2.0);
+            } else {
+                eyes = "closed";
+                arms = "tuck";
+                wish_sparkle = true;
+            }
         }
         "tea" => {
             prop = Some("tea");
@@ -516,11 +588,34 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
         }
     }
 
+    if yawn_mouth > 0 {
+        let (mw, mh, my) = if yawn_mouth == 2 {
+            (5.0f32, 6.0f32, oy + 10.5)
+        } else {
+            (3.0f32, 3.0f32, oy + 11.5)
+        };
+        let mx_c = ox + 7.0 * sf - mw / 2.0;
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipFillEllipse(g, eb as *mut GpBrush, mx_c, my, mw, mh);
+        if yawn_mouth == 2 {
+            let tg = solid_brush(argb4(255, 165, 82, 82));
+            GdipFillEllipse(g, tg as *mut GpBrush, mx_c + 1.0, my + 3.0, 3.0, 2.0);
+            GdipDeleteBrush(tg as *mut GpBrush);
+        }
+        GdipSetSmoothingMode(g, SmoothingModeNone);
+    } else if blow_mouth {
+        GdipFillRectangle(g, eb as *mut GpBrush, ox + 7.5 * sf, oy + 3.7 * sf, 2.0, 2.0);
+    }
+
     if blush {
         let pb = solid_brush(argb4(160, 250, 150, 150));
         px(g, pb, ox, oy, 4.0, 3.3, 1.0, 0.6);
         px(g, pb, ox, oy, 9.0, 3.3, 1.0, 0.6);
         GdipDeleteBrush(pb as *mut GpBrush);
+    }
+
+    if sc.focus {
+        draw_headphones(g, ox, oy);
     }
 
     if sc.q.as_ref().is_some_and(|q| q.su >= 90) && sc.act != "sleep" {
@@ -543,6 +638,20 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
     GdipDeleteBrush(bb as *mut GpBrush);
     GdipDeleteBrush(lb as *mut GpBrush);
     GdipDeleteBrush(eb as *mut GpBrush);
+
+    if wish_sparkle {
+        let pulse = 0.65 + 0.35 * ((t * 6.0).sin() as f32);
+        let a = (255.0 * pulse) as u8;
+        let sx = ox + 7.0 * sf;
+        let sy = oy - 6.0;
+        // crisp pixel 4-point star + tiny companion sparkle (✨)
+        fill_rect_color(g, argb4(a, 255, 228, 110), sx, sy - 2.0, 1.0, 5.0);
+        fill_rect_color(g, argb4(a, 255, 228, 110), sx - 2.0, sy, 5.0, 1.0);
+        fill_rect_color(g, argb4(a, 255, 255, 230), sx, sy, 1.0, 1.0);
+        let a2 = (200.0 * (1.2 - pulse).clamp(0.3, 1.0)) as u8;
+        fill_rect_color(g, argb4(a2, 255, 235, 150), sx + 4.0, sy - 3.0, 1.0, 3.0);
+        fill_rect_color(g, argb4(a2, 255, 235, 150), sx + 3.0, sy - 2.0, 3.0, 1.0);
+    }
 
     if sc.act == "butterfly" {
         draw_butterfly(g, sc.bf_x, sc.bf_y, t);
@@ -577,23 +686,62 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
     // particles
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     for p in &sc.parts {
-        let a = (255.0 * ((p.life / p.max) * 1.6).min(1.0)) as u8;
-        let pb = solid_brush(argb(a, p.c));
-        if let Some(ch) = p.ch {
-            let pf = if (p.size - 8.0).abs() < 0.01 {
-                res.f_heart
-            } else {
-                create_font(res.fam_sym, p.size, FontStyleRegular)
-            };
-            draw_str(g, ch, pf, pb, p.x, p.y, res.fmt_default);
-            if pf != res.f_heart {
-                GdipDeleteFont(pf);
+        let ratio = (p.life / p.max).clamp(0.0, 1.0);
+        match p.kind {
+            PartKind::Char(ch) => {
+                let a = (255.0 * (ratio * 1.6).min(1.0)) as u8;
+                let pb = solid_brush(argb(a, p.c));
+                let pf = if (p.size - 8.0).abs() < 0.01 {
+                    res.f_heart
+                } else {
+                    create_font(res.fam_sym, p.size, FontStyleRegular)
+                };
+                draw_str(g, ch, pf, pb, p.x, p.y, res.fmt_default);
+                if pf != res.f_heart {
+                    GdipDeleteFont(pf);
+                }
+                GdipDeleteBrush(pb as *mut GpBrush);
             }
-        } else {
-            let extra_h = (((p.life * 10.0) as i32) % 2) as f32;
-            GdipFillRectangle(g, pb as *mut GpBrush, p.x, p.y, p.size, p.size + extra_h);
+            PartKind::Rect => {
+                let a = (255.0 * (ratio * 1.6).min(1.0)) as u8;
+                let pb = solid_brush(argb(a, p.c));
+                let extra_h = (((p.life * 10.0) as i32) % 2) as f32;
+                GdipFillRectangle(g, pb as *mut GpBrush, p.x, p.y, p.size, p.size + extra_h);
+                GdipDeleteBrush(pb as *mut GpBrush);
+            }
+            PartKind::Bubble => {
+                let a = (195.0 * (ratio * 2.2).min(1.0)) as u8;
+                let fill_b = solid_brush(argb(a / 6, p.c));
+                GdipFillEllipse(g, fill_b as *mut GpBrush, p.x, p.y, p.size, p.size);
+                GdipDeleteBrush(fill_b as *mut GpBrush);
+                let mut pen: *mut GpPen = null_mut();
+                GdipCreatePen1(argb(a, p.c), 1.0, UnitWorld, &mut pen);
+                GdipDrawEllipse(g, pen, p.x, p.y, p.size, p.size);
+                GdipDeletePen(pen);
+                // specular highlight pixel
+                fill_rect_color(
+                    g,
+                    argb4(a, 255, 255, 255),
+                    p.x + 1.0,
+                    p.y + 1.0,
+                    1.0,
+                    1.0,
+                );
+            }
+            PartKind::Pop => {
+                GdipSetSmoothingMode(g, SmoothingModeNone);
+                let a = (230.0 * ratio) as u8;
+                let expand = p.size * (0.45 + 0.45 * (1.0 - ratio));
+                let cx = p.x + p.size / 2.0;
+                let cy = p.y + p.size / 2.0;
+                let col = argb(a, p.c);
+                fill_rect_color(g, col, cx - expand, cy - expand, 1.0, 1.0);
+                fill_rect_color(g, col, cx + expand, cy - expand, 1.0, 1.0);
+                fill_rect_color(g, col, cx - expand, cy + expand, 1.0, 1.0);
+                fill_rect_color(g, col, cx + expand, cy + expand, 1.0, 1.0);
+                GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            }
         }
-        GdipDeleteBrush(pb as *mut GpBrush);
     }
     GdipSetSmoothingMode(g, SmoothingModeNone);
 
@@ -678,7 +826,37 @@ unsafe fn draw_prop(g: *mut GpGraphics, prop: Option<&str>, ox: f32, oy: f32, t:
         GdipDeleteBrush(cover as *mut GpBrush);
         GdipDeleteBrush(page as *mut GpBrush);
         GdipDeleteBrush(line as *mut GpBrush);
+    } else if prop == "wand" {
+        // tiny 2 px stick + ring held at right side
+        let sx = ox + 12.6 * sf;
+        let sy = oy + 1.6 * sf;
+        fill_rect_color(g, argb4(255, 165, 175, 195), sx, sy + 4.0, 2.0, 7.0);
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut pen: *mut GpPen = null_mut();
+        GdipCreatePen1(argb4(255, 185, 220, 250), 1.0, UnitWorld, &mut pen);
+        GdipDrawEllipse(g, pen, sx - 1.5, sy - 0.5, 5.0, 5.0);
+        GdipDeletePen(pen);
+        GdipSetSmoothingMode(g, SmoothingModeNone);
     }
+}
+
+unsafe fn draw_headphones(g: *mut GpGraphics, ox: f32, oy: f32) {
+    let band = argb4(255, 72, 76, 84);
+    let hi = argb4(255, 114, 120, 130);
+    let pad = argb4(255, 44, 46, 52);
+    // 2 px band across the top of the head + side stems
+    fill_rect_color(g, band, ox + 8.0, oy - 3.0, 26.0, 2.0);
+    fill_rect_color(g, hi, ox + 11.0, oy - 3.0, 20.0, 1.0);
+    fill_rect_color(g, band, ox + 7.0, oy - 1.0, 2.0, 5.0);
+    fill_rect_color(g, band, ox + 33.0, oy - 1.0, 2.0, 5.0);
+    // left ear cup
+    fill_rect_color(g, band, ox + 6.0, oy + 3.0, 2.0, 8.0);
+    fill_rect_color(g, pad, ox + 8.0, oy + 4.0, 1.0, 6.0);
+    fill_rect_color(g, hi, ox + 6.0, oy + 5.0, 1.0, 4.0);
+    // right ear cup
+    fill_rect_color(g, band, ox + 34.0, oy + 3.0, 2.0, 8.0);
+    fill_rect_color(g, pad, ox + 33.0, oy + 4.0, 1.0, 6.0);
+    fill_rect_color(g, hi, ox + 35.0, oy + 5.0, 1.0, 4.0);
 }
 
 unsafe fn draw_butterfly(g: *mut GpGraphics, x: f32, y: f32, t: f64) {
@@ -969,12 +1147,29 @@ unsafe fn draw_card(
         }
         GdipDeletePath(bp);
 
-        let cd = match q {
-            None => String::new(),
-            Some(qq) => quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }),
+        let (cd, cd_amber) = if card == 0 && i == 0 {
+            if let Some(ref hhmm) = sc.forecast_hhmm {
+                (format!("{}{}", lang::t("out ~", "bitiş ~"), hhmm), true)
+            } else {
+                match q {
+                    None => (String::new(), false),
+                    Some(qq) => (quota::left_text(&qq.sr), false),
+                }
+            }
+        } else {
+            match q {
+                None => (String::new(), false),
+                Some(qq) => (quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }), false),
+            }
         };
         if !cd.is_empty() && drop_b.is_none_or(|db| sc.t - db.at >= 3.5) {
-            draw_str(g, &cd, res.f_cd, dim, b_right + 6.0, y, res.fmt_mid);
+            if cd_amber {
+                let ab = solid_brush(argb(255, Rgb::new(232, 172, 74)));
+                draw_str(g, &cd, res.f_cd, ab, b_right + 4.0, y, res.fmt_mid);
+                GdipDeleteBrush(ab as *mut GpBrush);
+            } else {
+                draw_str(g, &cd, res.f_cd, dim, b_right + 6.0, y, res.fmt_mid);
+            }
         }
 
         let s = if used < 0 {
@@ -1049,6 +1244,7 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
     let res = DrawRes::new();
     let names = [
         "sleep", "tea", "book", "butterfly", "wave", "think", "tool", "wait", "done", "pet",
+        "yawn", "bubbles", "star", "focus",
     ];
     let w = 920i32;
     let h = 40i32;
@@ -1078,11 +1274,14 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
             let mut sc = Scene::new(w, 3);
             sc.q = q.clone();
             sc.extra = Quota::load_extras(exe_dir);
-            sc.night_override = Some(n == "sleep");
+            sc.night_override = Some(n == "sleep" || n == "star");
             let mx = (120 + (i as i32) * 25) as f64;
             sc.mx = mx;
             sc.tx = mx;
 
+            if n == "focus" {
+                sc.set_focus(true);
+            }
             if matches!(n, "think" | "tool" | "wait" | "done" | "sleep") {
                 sc.set_state(n, if n == "tool" { "Edit" } else { "" });
             } else {
@@ -1092,8 +1291,17 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
             for _ in 0..10 {
                 sc.step(0.04);
             }
-            if matches!(n, "tea" | "book" | "butterfly" | "wave") {
-                sc.force_act(n, 20.0);
+            if matches!(
+                n,
+                "tea" | "book" | "butterfly" | "wave" | "yawn" | "bubbles" | "star"
+            ) {
+                let dur = match n {
+                    "yawn" => 1.5,
+                    "bubbles" => 4.0,
+                    "star" => 2.4,
+                    _ => 20.0,
+                };
+                sc.force_act(n, dur);
             }
             if n == "pet" {
                 sc.pet();
@@ -1109,7 +1317,9 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
             }
             let steps = match n {
                 "butterfly" => 40,
-                "done" => 12,
+                "bubbles" => 45,
+                "done" | "yawn" => 12,
+                "star" => 10,
                 _ => 8,
             };
             for _ in 0..steps {
