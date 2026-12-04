@@ -18,6 +18,7 @@ It shows what Claude Code is doing right now. While Claude thinks, it shows the 
 - Focus mode (right click → *Focus mode*: Auto, On, Off). On Auto, after about 20 minutes of steady work in the same app Perch puts on headphones and keeps quiet: no walking, no chatter, no confetti. It still tells you when a session needs permission. It switches off after 2 minutes away or a minute in another app.
 - Stars come out at night.
 - It hides while a full-screen app is in front, so it never sits on top of a video.
+- If it cannot read the Claude quota because Claude Code is stuck on its first-run setup, a folder trust prompt or a logged-out screen, it says so once and the tooltip tells you the fix.
 - About 4 MB of private memory and under 1% of one CPU core, in a single 440 KB exe written in Rust. It slows down while asleep and stops drawing while hidden.
 
 The UI is in English. Turkish is under right click → *Language*, or run `Perch.exe --lang tr` once.

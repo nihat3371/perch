@@ -3,6 +3,7 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -286,26 +287,60 @@ fn parse_claude_block(text: &str, title: &str) -> Option<ClaudeBlock> {
     Some(ClaudeBlock { used, reset })
 }
 
+pub static CLAUDE_STUCK: AtomicU8 = AtomicU8::new(0);
+
+pub fn claude_cwd(exe_dir: &Path) -> Option<String> {
+    std::env::var("PERCH_CWD")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| exe_dir.parent().map(|p| p.to_string_lossy().into_owned()))
+}
+
+fn stuck_reason(screen: &str) -> u8 {
+    if screen.contains("Choose the text style") || screen.contains("Let's get started") {
+        1
+    } else if screen.contains("Quick safety check")
+        || screen.contains("isn't trusted")
+        || screen.contains("Do you trust the files")
+    {
+        2
+    } else if screen.contains("Select login method")
+        || screen.contains("Please run /login")
+        || screen.contains("Not logged in")
+    {
+        3
+    } else {
+        0
+    }
+}
+
 pub fn read_claude(exe_dir: &Path) -> Option<String> {
     let exe = user_profile().join(".local\\bin\\claude.exe");
     if !exe.is_file() {
+        CLAUDE_STUCK.store(0, Ordering::Relaxed);
         return None;
     }
-    let cwd = std::env::var("PERCH_CWD")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| exe_dir.parent().map(|p| p.to_string_lossy().into_owned()));
+    let cwd = claude_cwd(exe_dir);
 
     let env = [
         ("PERCH_PROBE", "1"),
         ("CLAUDE_CODE_CHILD_SESSION", "1"),
     ];
     let sw = Instant::now();
-    let mut pty = Pty::start(&exe.to_string_lossy(), "", cwd.as_deref(), &env, 140, 50).ok()?;
+    let Ok(mut pty) = Pty::start(&exe.to_string_lossy(), "", cwd.as_deref(), &env, 140, 50) else {
+        CLAUDE_STUCK.store(0, Ordering::Relaxed);
+        return None;
+    };
 
+    let mut stuck = 0u8;
     while sw.elapsed().as_secs_f64() < 25.0 {
         thread::sleep(Duration::from_millis(250));
         let j = strip_claude_ansi(&pty.text());
+        let r = stuck_reason(&j);
+        if r != 0 {
+            stuck = r;
+        }
         let tail: String = {
             let chars: Vec<char> = j.chars().collect();
             if chars.len() > 400 {
@@ -319,7 +354,12 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
             pty.clear();
             thread::sleep(Duration::from_millis(1000));
         }
-        if strip_claude_ansi(&pty.text()).contains("shift+tab") {
+        let after = strip_claude_ansi(&pty.text());
+        let r = stuck_reason(&after);
+        if r != 0 {
+            stuck = r;
+        }
+        if after.contains("shift+tab") {
             break;
         }
     }
@@ -335,6 +375,10 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
     while sw.elapsed().as_secs_f64() < 40.0 {
         thread::sleep(Duration::from_millis(500));
         let t = strip_claude_ansi(&pty.text());
+        let r = stuck_reason(&t);
+        if r != 0 {
+            stuck = r;
+        }
         let s = parse_claude_block(&t, "Current session");
         let w = parse_claude_block(&t, "Current week (all models)");
         if let (Some(sb), Some(wb)) = (s, w) {
@@ -342,13 +386,20 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
             let sr = serde_json::to_string(&sb.reset).unwrap_or_else(|_| "\"\"".into());
             let wr = serde_json::to_string(&wb.reset).unwrap_or_else(|_| "\"\"".into());
             pty.kill();
+            CLAUDE_STUCK.store(0, Ordering::Relaxed);
             return Some(format!(
                 "{{\"session\": {{\"used\": {}, \"reset\": {}}}, \"week\": {{\"used\": {}, \"reset\": {}}}, \"at\": {}}}",
                 sb.used, sr, wb.used, wr, at
             ));
         }
     }
+    let last = strip_claude_ansi(&pty.text());
+    let r = stuck_reason(&last);
+    if r != 0 {
+        stuck = r;
+    }
     pty.kill();
+    CLAUDE_STUCK.store(stuck, Ordering::Relaxed);
     None
 }
 
@@ -1028,5 +1079,51 @@ pub fn probe(exe_dir: &Path, kind: &str, out_path: &str) -> i32 {
             if ok { 0 } else { 1 }
         }
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stuck_reason_setup() {
+        assert_eq!(
+            stuck_reason("Welcome to Claude Code!\r\nLet's get started.\r\nChoose the text style that looks best"),
+            1
+        );
+        assert_eq!(stuck_reason("\u{feff}  Choose the text style  "), 1);
+        assert_eq!(stuck_reason("Let's get started\r\n"), 1);
+    }
+
+    #[test]
+    fn stuck_reason_trust() {
+        assert_eq!(
+            stuck_reason("Quick safety check: Is this a project you created or one you trust?\r\nC:\\Users\\şğü\\proje"),
+            2
+        );
+        assert_eq!(
+            stuck_reason("Do you trust the files in this folder?\r\n1. Yes, proceed\r\nEsc to cancel"),
+            2
+        );
+        assert_eq!(
+            stuck_reason("Claude Code didn't start because this folder isn't trusted.\r\n"),
+            2
+        );
+    }
+
+    #[test]
+    fn stuck_reason_login() {
+        assert_eq!(stuck_reason("Select login method:\r\n1. Claude account"), 3);
+        assert_eq!(stuck_reason("Invalid API key · Please run /login\r\n"), 3);
+        assert_eq!(stuck_reason("  Not logged in  "), 3);
+    }
+
+    #[test]
+    fn stuck_reason_normal_usage_is_zero() {
+        let screen = "\x1b[1mCurrent session\x1b[0m\r\n  18% used\r\n  Resets 3pm (Europe/Istanbul)\r\n\
+                      Current week (all models)\r\n  7% used\r\n  Resets Dec 8, 1am (Europe/Istanbul)\r\n";
+        assert_eq!(stuck_reason(&strip_claude_ansi(screen)), 0);
+        assert_eq!(stuck_reason(""), 0);
     }
 }

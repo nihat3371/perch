@@ -650,6 +650,7 @@ struct AppState {
     cur_hand: HCURSOR,
     focus_setting: FocusSetting,
     deep_work: DeepWorkState,
+    claude_stuck: u8,
 }
 
 impl AppState {
@@ -730,6 +731,7 @@ impl AppState {
             cur_hand,
             focus_setting,
             deep_work,
+            claude_stuck: 0,
         }
     }
 
@@ -1198,7 +1200,64 @@ impl AppState {
         self.apply_quota();
         self.refreshing = false;
         self.sc.refreshing = false;
+        let stuck = readers::CLAUDE_STUCK.load(Ordering::Relaxed);
+        if stuck != self.claude_stuck {
+            self.claude_stuck = stuck;
+            let msg = match stuck {
+                1 => Some(lang::t(
+                    "Claude Code needs setup, run claude once",
+                    "Claude Code kurulum bekliyor, claude'u bir kez aç",
+                )),
+                2 => Some(lang::t(
+                    "Claude Code doesn't trust this folder",
+                    "Claude Code bu klasöre güvenmiyor",
+                )),
+                3 => Some(lang::t(
+                    "Claude Code is logged out",
+                    "Claude Code'da oturum kapalı",
+                )),
+                _ => None,
+            };
+            if let Some(m) = msg {
+                self.sc.say_text(m, 6.0);
+            }
+        }
         self.update_tip();
+    }
+
+    fn stuck_tip(&self) -> Option<String> {
+        match self.claude_stuck {
+            1 => Some(
+                lang::t(
+                    "Quota read stuck on Claude Code's first-run setup. Open a terminal, run claude once and finish it.",
+                    "Kota okuma Claude Code'un ilk kurulum ekranında takıldı. Terminalde claude'u bir kez açıp kurulumu bitir.",
+                )
+                .to_string(),
+            ),
+            2 => {
+                let folder = readers::claude_cwd(&self.dir)
+                    .unwrap_or_else(|| self.dir.to_string_lossy().into_owned());
+                Some(if lang::is_tr() {
+                    format!(
+                        "Kota okuma takıldı: {} içinde claude'u bir kez açıp Yes de.",
+                        folder
+                    )
+                } else {
+                    format!(
+                        "Quota read stuck: run claude once in {} and choose Yes.",
+                        folder
+                    )
+                })
+            }
+            3 => Some(
+                lang::t(
+                    "Quota read stuck: Claude Code is logged out. Run claude and /login.",
+                    "Kota okuma takıldı: Claude Code'da oturum kapalı. claude'u açıp /login yap.",
+                )
+                .to_string(),
+            ),
+            _ => None,
+        }
     }
 
     fn on_quick_done(&mut self) {
@@ -1265,10 +1324,10 @@ impl AppState {
             for i in 0..3 {
                 let Some(q) = all[i] else {
                     if i == 0 {
-                        lines.push(
+                        lines.push(self.stuck_tip().unwrap_or_else(|| {
                             lang::t("Claude: quota could not be read", "Claude: kota okunamadı")
-                                .to_string(),
-                        );
+                                .to_string()
+                        }));
                     }
                     continue;
                 };
@@ -1281,6 +1340,9 @@ impl AppState {
                     fmt_row(q.wu, &q.wr)
                 ));
                 if i == 0 {
+                    if let Some(tip) = self.stuck_tip() {
+                        lines.push(format!("    {}", tip));
+                    }
                     if let Some(ref hhmm) = self.sc.forecast_hhmm {
                         let line = if lang::is_tr() {
                             format!(
