@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/banner.png" alt="Perch"></p>
+
 # Perch
 
 **A small pixel Claude that lives on the empty part of your Windows taskbar.**
