@@ -262,7 +262,12 @@ static class Readers
     const int SQLITE_OPEN_READONLY = 1, SQLITE_OPEN_URI = 0x40;
 
     static double NowUnix() { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0; }
-    static string UserProfile() { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
+    // PERCH_HOME: test seam (tests/parity.py points the readers at fixture folders)
+    static string UserProfile()
+    {
+        string h = Environment.GetEnvironmentVariable("PERCH_HOME");
+        return string.IsNullOrEmpty(h) ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) : h;
+    }
     static JavaScriptSerializer NewSerializer() { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }; }
 
     public static string AgyPath()
@@ -840,7 +845,7 @@ static class Program
             var fh = rl != null && rl.ContainsKey("five_hour") ? rl["five_hour"] as Dictionary<string, object> : null;
             var sd = rl != null && rl.ContainsKey("seven_day") ? rl["seven_day"] as Dictionary<string, object> : null;
             if (fh == null || sd == null) return 0;
-            Func<Dictionary<string, object>, int> used = m => (int)Math.Round(Convert.ToDouble(m["used_percentage"], CultureInfo.InvariantCulture));
+            Func<Dictionary<string, object>, int> used = m => (int)Math.Round(Convert.ToDouble(m["used_percentage"], CultureInfo.InvariantCulture), MidpointRounding.AwayFromZero);
             Func<Dictionary<string, object>, bool, string> reset = (m, day) =>
             {
                 if (!m.ContainsKey("resets_at") || m["resets_at"] == null) return "";
@@ -878,7 +883,7 @@ static class Program
                 case "UserPromptSubmit": case "PostToolUse": st = "think"; break;
                 case "PreToolUse": st = "tool"; det = J(s, "tool_name"); break;
                 case "PermissionRequest": st = "wait"; break;
-                case "Notification": if (J(s, "message").ToLower().Contains("permission")) st = "wait"; break;
+                case "Notification": if (J(s, "message").ToLowerInvariant().Contains("permission")) st = "wait"; break;
                 case "Stop": st = "done"; break;
                 case "SessionEnd": if (File.Exists(f)) File.Delete(f); return 0;
             }

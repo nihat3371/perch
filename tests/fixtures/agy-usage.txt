@@ -1,0 +1,14 @@
+ GEMINI MODELS
+   Weekly Limit Remaining
+     ██████████████████      87.5%
+     Refreshes in 2d 3h 10m
+   Five Hour Limit Remaining
+     ████████████            62.0%
+     Refreshes in 4h 5m
+
+ CLAUDE AND GPT MODELS
+   Weekly Limit Remaining
+     ████████████████████    100%
+   Five Hour Limit Remaining
+     ███████████████         75.25%
+     Refreshes in 1h 20m

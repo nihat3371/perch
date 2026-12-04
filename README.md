@@ -16,7 +16,7 @@ It shows what Claude Code is doing right now. While Claude thinks, it shows the 
 - The bars show what is left: full when the window is fresh, shrinking as you spend. Next to each bar is a live countdown to its reset (`2h 15m`, `3d 4h`). A full bar shines, so you know it is time to put it to work. When a quota changes, the card flashes and shows how much went or came back (`−2`, `+5`). When the 5-hour window resets, confetti.
 - Stars come out at night.
 - It hides while a full-screen app is in front, so it never sits on top of a video.
-- About 35 MB of RAM and around 1% of one CPU core. It slows down while asleep and stops drawing while hidden.
+- About 4 MB of private memory and under 1% of one CPU core, in a single 420 KB exe written in Rust. It slows down while asleep and stops drawing while hidden.
 
 The UI is in English. Turkish is under right click → *Language*, or run `Perch.exe --lang tr` once.
 
@@ -32,7 +32,7 @@ If you use them, Perch also reads Gemini quota from Antigravity (`agy` → `/usa
 
 Needs Windows 10 (1809 or later) or 11 and the Claude Code CLI at `~/.local/bin/claude.exe`. Nothing else: no Python, no runtime to install.
 
-1. Build it with `powershell -ExecutionPolicy Bypass -File build.ps1` (uses the C# compiler that ships with .NET Framework), or grab `Perch.exe` from the [latest release](../../releases/latest).
+1. Grab `Perch.exe` from the [latest release](../../releases/latest), or build it with `powershell -ExecutionPolicy Bypass -File build.ps1` (needs Rust with the MSVC toolchain).
 2. Run `claude` once in the folder above `perch` and trust it. Perch starts Claude there, and the trust prompt would block it. Set `PERCH_CWD` to use another folder.
 3. Add the hooks to `~/.claude/settings.json`, with your own path:
 
@@ -62,6 +62,7 @@ Needs Windows 10 (1809 or later) or 11 and the Claude Code CLI at `~/.local/bin/
 - A vertical taskbar is not supported. With an auto-hiding taskbar, Perch hides along with it.
 - `Perch.exe --shot out.png` draws every state into one image without opening a window.
 - `Perch.exe --probe claude|agy|go out.json` runs one quota reader and writes what it found.
+- The source is in `rs/`. Up to v2.2 Perch was C# (`Perch.cs`, still here as the reference). `tests/parity.py --exe Perch.exe` checks any build against the behavior written down in `tests/BEHAVIOR.md`, with fake `claude`/`agy` programs and a fixture database, so it never touches your real quota or files. Add `--live` to check the running window too.
 
 ## License
 

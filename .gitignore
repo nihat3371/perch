@@ -5,3 +5,4 @@ extras.json
 __pycache__/
 extras.tmp
 go.tmp
+rs/target/
