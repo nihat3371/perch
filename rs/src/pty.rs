@@ -3,7 +3,6 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON};
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::CreatePipe;
-use windows_sys::Win32::System::StationsAndDesktops::CreateDesktopW;
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, HDESK};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
     TerminateProcess, UpdateProcThreadAttribute, CREATE_UNICODE_ENVIRONMENT,
@@ -23,8 +22,6 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::lang::to_wide;
-
-static DESK: AtomicIsize = AtomicIsize::new(0);
 
 struct SendHandle(HANDLE);
 unsafe impl Send for SendHandle {}
@@ -38,6 +35,7 @@ pub struct Pty {
     buf: Arc<Mutex<String>>,
     reader: Option<JoinHandle<()>>,
     killed: bool,
+    desk: HDESK,
 }
 
 impl Pty {
@@ -48,6 +46,7 @@ impl Pty {
         extra_env: &[(&str, &str)],
         cols: i16,
         rows: i16,
+        hidden: bool,
     ) -> Result<Self, String> {
         unsafe {
             let mut in_read: HANDLE = null_mut();
@@ -113,14 +112,15 @@ impl Pty {
             si.StartupInfo.hStdError = null_mut();
             si.lpAttributeList = attr_list;
 
+            // A hidden desktop per read: one kept for Perch's lifetime was found gone after some hours,
+            // and every child that needs user32 (agy) then failed to start on it.
             let mut desk_w = to_wide("PerchProbe");
-            if DESK.load(Ordering::Relaxed) == 0 {
-                let d = CreateDesktopW(desk_w.as_ptr(), null(), null(), 0, 0x1000_0000, null());
-                if !d.is_null() {
-                    DESK.store(d as isize, Ordering::Relaxed);
-                }
-            }
-            if DESK.load(Ordering::Relaxed) != 0 {
+            let desk = if hidden {
+                CreateDesktopW(desk_w.as_ptr(), null(), null(), 0, 0x1000_0000, null())
+            } else {
+                null_mut()
+            };
+            if !desk.is_null() {
                 si.StartupInfo.lpDesktop = desk_w.as_mut_ptr();
             }
 
@@ -151,6 +151,9 @@ impl Pty {
             DeleteProcThreadAttributeList(attr_list);
 
             if ok == 0 {
+                if !desk.is_null() {
+                    CloseDesktop(desk);
+                }
                 ClosePseudoConsole(h_pc);
                 CloseHandle(in_write);
                 CloseHandle(out_read);
@@ -171,6 +174,7 @@ impl Pty {
                 buf,
                 reader: Some(reader),
                 killed: false,
+                desk,
             })
         }
     }
@@ -247,6 +251,10 @@ impl Pty {
             if !self.h_thread.is_null() {
                 CloseHandle(self.h_thread);
                 self.h_thread = null_mut();
+            }
+            if !self.desk.is_null() {
+                CloseDesktop(self.desk);
+                self.desk = null_mut();
             }
         }
     }

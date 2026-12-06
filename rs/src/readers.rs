@@ -308,7 +308,7 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
         ("CLAUDE_CODE_CHILD_SESSION", "1"),
     ];
     let sw = Instant::now();
-    let Ok(mut pty) = Pty::start(&exe.to_string_lossy(), "", cwd.as_deref(), &env, 140, 50) else {
+    let Ok(mut pty) = Pty::start(&exe.to_string_lossy(), "", cwd.as_deref(), &env, 140, 50, true) else {
         CLAUDE_STUCK.store(0, Ordering::Relaxed);
         return None;
     };
@@ -580,16 +580,26 @@ pub fn read_agy_block(timeout_secs: f64) -> Value {
     if !exe.is_file() {
         return json!({ "ok": false, "groups": [], "error": "agy_missing" });
     }
+    let first = read_agy_once(&exe, timeout_secs, true);
+    // Inside a long-running Perch, agy sometimes cannot load user32 on the hidden desktop
+    // (root cause unknown). ConPTY shows no window, so the normal desktop is a safe second try.
+    if first.get("error").and_then(|e| e.as_str()) == Some("user32") {
+        return read_agy_once(&exe, timeout_secs, false);
+    }
+    first
+}
+
+fn read_agy_once(exe: &Path, timeout_secs: f64, hidden: bool) -> Value {
     let cwd = user_profile().to_string_lossy().into_owned();
     let sw = Instant::now();
-    let mut pty = match Pty::start(&exe.to_string_lossy(), "", Some(&cwd), &[], 160, 50) {
+    let mut pty = match Pty::start(&exe.to_string_lossy(), "", Some(&cwd), &[], 160, 50, hidden) {
         Ok(p) => p,
         Err(e) => return json!({ "ok": false, "groups": [], "error": e }),
     };
 
     while sw.elapsed().as_secs_f64() < 12.0 {
         let joined = strip_agy_ansi(&pty.text());
-        if joined.contains("shortcuts") || joined.contains('>') {
+        if joined.contains("shortcuts") || joined.contains('>') || joined.contains("panic:") {
             break;
         }
         thread::sleep(Duration::from_millis(100));
@@ -616,6 +626,10 @@ pub fn read_agy_block(timeout_secs: f64) -> Value {
             send_usage(&pty);
         }
         let screen = strip_agy_ansi(&pty.text());
+        if screen.contains("Failed to load user32") {
+            pty.kill();
+            return json!({ "ok": false, "groups": [], "error": "user32" });
+        }
         groups = parse_agy(&screen, now_unix_f64());
         // The footer is drawn after every group, so the screen is complete (a full pool shows no "Refreshes in").
         if has_agy_resets(&groups) || (groups.len() >= 2 && screen.contains("Within each group")) {
@@ -657,8 +671,16 @@ pub fn probe(exe_dir: &Path, kind: &str, out_path: &str) -> i32 {
                 1
             }
         },
-        "agy" => {
+        "agy" | "both" => {
+            // "both": a Claude read runs alongside in this process, the way Perch starts its reads
+            let side = (kind == "both").then(|| {
+                let d = exe_dir.to_path_buf();
+                thread::spawn(move || read_claude(&d))
+            });
             let agy = read_agy_block(25.0);
+            if let Some(h) = side {
+                let _ = h.join();
+            }
             let ok = agy.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let obj = json!({ "updated": now_unix_f64(), "agy": agy });
             let _ = fs::write(out_path, obj.to_string().as_bytes());
