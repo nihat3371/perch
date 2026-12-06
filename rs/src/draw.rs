@@ -88,7 +88,6 @@ pub struct DrawRes {
     f_pct: *mut GpFont,
     f_cd: *mut GpFont,
     f_glyph11: *mut GpFont,
-    f_glyph10: *mut GpFont,
     f_bang: *mut GpFont,
     f_heart: *mut GpFont,
     fmt_default: *mut GpStringFormat,
@@ -126,7 +125,6 @@ impl DrawRes {
             let f_pct = create_font(fam_semi, 9.5, FontStyleRegular);
             let f_cd = create_font(fam_semi, 8.0, FontStyleRegular);
             let f_glyph11 = create_font(fam_sym, 11.0, FontStyleBold);
-            let f_glyph10 = create_font(fam_sym, 10.0, FontStyleBold);
             let f_bang = create_font(fam_ui, 11.0, FontStyleBold);
             let f_heart = create_font(fam_sym, 8.0, FontStyleRegular);
 
@@ -157,7 +155,6 @@ impl DrawRes {
                 f_pct,
                 f_cd,
                 f_glyph11,
-                f_glyph10,
                 f_bang,
                 f_heart,
                 fmt_default,
@@ -179,7 +176,6 @@ impl Drop for DrawRes {
                 self.f_pct,
                 self.f_cd,
                 self.f_glyph11,
-                self.f_glyph10,
                 self.f_bang,
                 self.f_heart,
             ] {
@@ -948,11 +944,8 @@ unsafe fn draw_quota(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &DrawRes)
         sc.refreshing,
         res,
     );
-    for i in 0..2 {
-        if sc.extra[i].is_none() || sc.vis[i] <= 0.01 {
-            continue;
-        }
-        let w = (cw + gap) * ease(sc.vis[i]);
+    if sc.extra.is_some() && sc.vis > 0.01 {
+        let w = (cw + gap) * ease(sc.vis);
         x -= w;
         let mut st = 0u32;
         GdipSaveGraphics(g, &mut st);
@@ -968,8 +961,8 @@ unsafe fn draw_quota(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &DrawRes)
             g,
             sc,
             bg,
-            i + 1,
-            sc.extra[i].as_ref(),
+            1,
+            sc.extra.as_ref(),
             x,
             4.0,
             cw,
@@ -1014,15 +1007,11 @@ unsafe fn draw_card(
 
     let max_age = if card == 0 { 20.0 * 60.0 } else { 40.0 * 60.0 };
     let stale = q.is_none_or(|qq| qq.age() > max_age);
-    let tints = [BODY, Rgb::new(120, 150, 255), Rgb::new(90, 120, 255)];
+    let tints = [BODY, Rgb::new(120, 150, 255)];
     {
-        let gf = if card == 2 { res.f_glyph10 } else { res.f_glyph11 };
+        let gf = res.f_glyph11;
         let gb = solid_brush(argb(255, tints[card]));
-        let glyph = match card {
-            0 => "✻",
-            1 => "✦",
-            _ => "D",
-        };
+        let glyph = if card == 0 { "✻" } else { "✦" };
         draw_str(
             g,
             glyph,
@@ -1147,29 +1136,12 @@ unsafe fn draw_card(
         }
         GdipDeletePath(bp);
 
-        let (cd, cd_amber) = if card == 0 && i == 0 {
-            if let Some(ref hhmm) = sc.forecast_hhmm {
-                (format!("{}{}", lang::t("out ~", "bitiş ~"), hhmm), true)
-            } else {
-                match q {
-                    None => (String::new(), false),
-                    Some(qq) => (quota::left_text(&qq.sr), false),
-                }
-            }
-        } else {
-            match q {
-                None => (String::new(), false),
-                Some(qq) => (quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }), false),
-            }
+        let cd = match q {
+            None => String::new(),
+            Some(qq) => quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }),
         };
         if !cd.is_empty() && drop_b.is_none_or(|db| sc.t - db.at >= 3.5) {
-            if cd_amber {
-                let ab = solid_brush(argb(255, Rgb::new(232, 172, 74)));
-                draw_str(g, &cd, res.f_cd, ab, b_right + 4.0, y, res.fmt_mid);
-                GdipDeleteBrush(ab as *mut GpBrush);
-            } else {
-                draw_str(g, &cd, res.f_cd, dim, b_right + 6.0, y, res.fmt_mid);
-            }
+            draw_str(g, &cd, res.f_cd, dim, b_right + 6.0, y, res.fmt_mid);
         }
 
         let s = if used < 0 {
@@ -1310,10 +1282,9 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
             if n == "tea" {
                 sc.drop_badge(0, 0, 2);
                 sc.drop_badge(1, 1, 3);
-                sc.drop_badge(2, 0, -5);
             }
             if n == "book" {
-                sc.show_extra(0, 20.0);
+                sc.show_extra(20.0);
             }
             let steps = match n {
                 "butterfly" => 40,

@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -27,7 +27,9 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::System::SystemInformation::{
+    GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, SetProcessWorkingSetSize,
 };
@@ -57,10 +59,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::draw::{draw_scene, DrawRes, GdipGuard};
 use crate::hook::strip_bom_utf8;
 use crate::lang::{self, to_wide};
-use crate::quota::{self, Quota, QuotaSample};
+use crate::quota::{self, Quota};
 use crate::readers;
 use crate::scene::{Rgb, Scene};
-use crate::time_util::{format_local_reset, now_unix_secs};
+use crate::time_util::now_unix_secs;
 
 const WIN_W: i32 = 920;
 const TIMER_ANIM: usize = 1;
@@ -68,7 +70,6 @@ const TIMER_WATCH: usize = 2;
 
 const WM_APP_QUOTA_DONE: u32 = WM_APP + 1;
 const WM_APP_EXTRAS_DONE: u32 = WM_APP + 2;
-const WM_APP_QUICK_DONE: u32 = WM_APP + 3;
 
 const EVENT_OBJECT_REORDER: u32 = 0x8004;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
@@ -404,15 +405,6 @@ fn auto_start_set(enable: bool) {
     }
 }
 
-pub fn quick_read(dir: &Path) {
-    let o = readers::read_go_json();
-    if o.trim_start().starts_with('{') {
-        let _g = FILE_LOCK.lock();
-        let merged = quota::keep_good(dir, &o);
-        let _ = fs::write(dir.join("extras.json"), merged.as_bytes());
-    }
-}
-
 struct OffscreenBuf {
     mem_dc: HDC,
     hbmp: HBITMAP,
@@ -543,6 +535,26 @@ fn sample_pixel(x: i32, y: i32) -> Option<Rgb> {
     }
 }
 
+/// Automatic reads wait while free RAM is below this (700 MB, about one Claude read at its peak).
+const MIN_FREE_RAM: u64 = 700 * 1024 * 1024;
+
+/// Free physical RAM in bytes (u64::MAX if Windows does not tell).
+fn free_ram() -> u64 {
+    unsafe {
+        let mut ms: MEMORYSTATUSEX = std::mem::zeroed();
+        ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) == 0 {
+            return u64::MAX;
+        }
+        ms.ullAvailPhys
+    }
+}
+
+/// True when an automatic quota read must wait: a full-screen app (game) is in front or RAM is tight.
+fn defer_reads(fullscreen: bool, avail_bytes: u64) -> bool {
+    fullscreen || avail_bytes < MIN_FREE_RAM
+}
+
 fn fullscreen_app() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -631,10 +643,8 @@ struct AppState {
     done_at: f64,
     refreshing: bool,
     extra_refreshing: bool,
-    quick_running: bool,
     was_over_cards: bool,
     was_calm: bool,
-    last_quick: Option<Instant>,
     last_quota: Option<Instant>,
     last_extra: Option<Instant>,
     claude_used: Option<Instant>,
@@ -642,8 +652,6 @@ struct AppState {
     last_proc_scan: Option<Instant>,
     usage_seen: Option<SystemTime>,
     hook: HWINEVENTHOOK,
-    history: Vec<QuotaSample>,
-    forecast_at: Option<i64>,
     wait_hwnd: usize,
     wait_tip_active: bool,
     cur_arrow: HCURSOR,
@@ -659,14 +667,6 @@ impl AppState {
         let mut sc = Scene::new(WIN_W, seed);
         sc.q = Quota::load(&dir);
         sc.extra = Quota::load_extras(&dir);
-        let mut history = quota::load_history(&dir);
-        if let Some(ref q) = sc.q {
-            if quota::push_history(&mut history, q.at, q.su, &q.sr) {
-                quota::save_history(&dir, &history);
-            }
-        }
-        let forecast_at = quota::forecast(&history, now_unix_secs());
-        sc.forecast_hhmm = forecast_at.map(|ts| format_local_reset(ts, false));
 
         let focus_setting = focus_setting_get();
         let deep_work = DeepWorkState::default();
@@ -712,10 +712,8 @@ impl AppState {
             done_at: -99.0,
             refreshing: false,
             extra_refreshing: false,
-            quick_running: false,
             was_over_cards: false,
             was_calm: false,
-            last_quick: None,
             last_quota: None,
             last_extra: None,
             claude_used: None,
@@ -723,8 +721,6 @@ impl AppState {
             last_proc_scan: None,
             usage_seen,
             hook,
-            history,
-            forecast_at,
             wait_hwnd: 0,
             wait_tip_active: false,
             cur_arrow,
@@ -741,17 +737,6 @@ impl AppState {
             && unsafe { IsWindow(self.wait_hwnd as HWND) != 0 }
     }
 
-    fn update_forecast(&mut self) -> bool {
-        let nf = quota::forecast(&self.history, now_unix_secs());
-        if nf != self.forecast_at {
-            self.forecast_at = nf;
-            self.sc.forecast_hhmm = nf.map(|ts| format_local_reset(ts, false));
-            true
-        } else {
-            false
-        }
-    }
-
     fn startup(&mut self) {
         self.set_anim_timer(if self.sc.calm() { 110 } else { 40 });
         unsafe {
@@ -759,13 +744,16 @@ impl AppState {
         }
         self.place(true);
         self.read_states();
-        self.refresh_quota();
-        self.refresh_extras();
+        // Like every automatic read, the startup read waits for a game / heavy work to end
+        // (watch() then reads soon after, see last_quota / last_extra).
+        if !defer_reads(fullscreen_app(), free_ram()) {
+            self.refresh_quota();
+            self.refresh_extras();
+        }
         self.update_tip();
         if !self.sc.focus {
             self.sc.greet();
-            self.sc.show_extra(0, 8.0);
-            self.sc.show_extra(1, 8.0);
+            self.sc.show_extra(8.0);
         }
         unsafe {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -840,11 +828,7 @@ impl AppState {
             && ly >= 0.0
             && ly < self.win_h as f32;
         if over_cards {
-            self.sc.show_extra(0, 1.2);
-            self.sc.show_extra(1, 1.2);
-            if !self.was_over_cards {
-                self.quick_extras();
-            }
+            self.sc.show_extra(1.2);
         }
         self.was_over_cards = over_cards;
 
@@ -880,14 +864,12 @@ impl AppState {
         if want_focus != self.sc.focus {
             self.sc.set_focus(want_focus);
             if want_focus && !self.was_over_cards {
-                self.sc.extra_until = [0.0, 0.0];
+                self.sc.extra_until = 0.0;
             }
             self.update_tip();
         }
-        if self.update_forecast() {
-            self.update_tip();
-        }
-        if fullscreen_app() || spot().is_none() {
+        let fullscreen = fullscreen_app();
+        if fullscreen || spot().is_none() {
             if self.visible {
                 self.visible = false;
                 unsafe {
@@ -929,10 +911,7 @@ impl AppState {
             .is_none_or(|t| t.elapsed().as_secs_f64() >= 5.0)
         {
             self.last_proc_scan = Some(now);
-            if !self.extra_refreshing
-                && !self.quick_running
-                && running_any(&["agy", "Antigravity", "opencode"])
-            {
+            if !self.extra_refreshing && running_any(&["agy", "Antigravity"]) {
                 self.other_used = Some(now);
             }
         }
@@ -946,6 +925,11 @@ impl AppState {
             }
         }
 
+        // Automatic reads never lag a game or heavy work; the normal conditions fire again later.
+        if defer_reads(fullscreen, free_ram()) {
+            return;
+        }
+
         let age = self
             .last_quota
             .map_or(1e9, |t| t.elapsed().as_secs_f64() / 60.0);
@@ -955,15 +939,17 @@ impl AppState {
             (Some(_), None) => true,
             _ => false,
         };
-        let need_claude = match self.sc.q.as_ref() {
-            None => age > 5.0,
-            Some(q) => {
-                (claude_after && age > 5.0 && fresh > 300.0)
-                    || (self.sc.state == "done" && age > 1.5 && fresh > 90.0)
-                    || (q.reset_since() && age > 2.0)
-                    || (age > 60.0 && fresh > 3600.0)
-            }
-        };
+        // last_quota None = the startup read was deferred
+        let need_claude = self.last_quota.is_none()
+            || match self.sc.q.as_ref() {
+                None => age > 5.0,
+                Some(q) => {
+                    (claude_after && age > 5.0 && fresh > 300.0)
+                        || (self.sc.state == "done" && age > 1.5 && fresh > 90.0)
+                        || (q.reset_since() && age > 2.0)
+                        || (age > 60.0 && fresh > 3600.0)
+                }
+            };
         if need_claude {
             self.refresh_quota();
         }
@@ -976,9 +962,8 @@ impl AppState {
             (Some(_), None) => true,
             _ => false,
         };
-        let extra_reset = self.sc.extra[0].as_ref().is_some_and(|q| q.reset_since())
-            || self.sc.extra[1].as_ref().is_some_and(|q| q.reset_since());
-        if (other_after && eage > 10.0) || (extra_reset && eage > 2.0) || eage > 60.0 {
+        let extra_reset = self.sc.extra.as_ref().is_some_and(|q| q.reset_since());
+        if (other_after && eage > 3.0) || (extra_reset && eage > 2.0) || eage > 60.0 {
             self.refresh_extras();
         }
     }
@@ -1115,10 +1100,6 @@ impl AppState {
                 }
             }
         }
-        if quota::push_history(&mut self.history, nq.at, nq.su, &nq.sr) {
-            quota::save_history(&self.dir, &self.history);
-        }
-        self.update_forecast();
         self.sc.q = Some(nq);
     }
 
@@ -1152,30 +1133,8 @@ impl AppState {
         });
     }
 
-    fn quick_extras(&mut self) {
-        if self.quick_running
-            || self.extra_refreshing
-            || !readers::has_go()
-            || self
-                .last_quick
-                .is_some_and(|t| t.elapsed().as_secs_f64() < 30.0)
-        {
-            return;
-        }
-        self.quick_running = true;
-        self.last_quick = Some(Instant::now());
-        let dir = self.dir.clone();
-        let hwnd_raw = self.hwnd as isize;
-        thread::spawn(move || {
-            quick_read(&dir);
-            unsafe {
-                PostMessageW(hwnd_raw as HWND, WM_APP_QUICK_DONE, 0, 0);
-            }
-        });
-    }
-
     fn refresh_extras(&mut self) {
-        if self.extra_refreshing || !readers::has_extras() {
+        if self.extra_refreshing || !readers::has_agy() {
             return;
         }
         self.extra_refreshing = true;
@@ -1260,25 +1219,12 @@ impl AppState {
         }
     }
 
-    fn on_quick_done(&mut self) {
-        let nx = Quota::load_extras(&self.dir);
-        let old1 = self.sc.extra[1].clone();
-        self.compare(2, old1.as_ref(), nx[1].as_ref());
-        if nx[1].is_some() {
-            self.sc.extra[1] = nx[1].clone();
-        }
-        self.quick_running = false;
-        self.update_tip();
-    }
-
     fn on_extras_done(&mut self) {
         let nx = Quota::load_extras(&self.dir);
-        for i in 0..2 {
-            let old = self.sc.extra[i].clone();
-            self.compare(i + 1, old.as_ref(), nx[i].as_ref());
-            if nx[i].is_some() {
-                self.sc.extra[i] = nx[i].clone();
-            }
+        let old = self.sc.extra.clone();
+        self.compare(1, old.as_ref(), nx.as_ref());
+        if nx.is_some() {
+            self.sc.extra = nx;
         }
         self.extra_refreshing = false;
         self.sc.extra_refreshing = false;
@@ -1296,12 +1242,8 @@ impl AppState {
             )
             .to_string()
         } else {
-            let long_name = ["Claude", "Gemini (Antigravity)", "DeepSeek (OpenCode Go)"];
-            let all = [
-                self.sc.q.as_ref(),
-                self.sc.extra[0].as_ref(),
-                self.sc.extra[1].as_ref(),
-            ];
+            let long_name = ["Claude", "Gemini (Antigravity)"];
+            let all = [self.sc.q.as_ref(), self.sc.extra.as_ref()];
             let fmt_row = |u: i32, rs: &str| -> String {
                 if u < 0 {
                     "—".to_string()
@@ -1321,7 +1263,7 @@ impl AppState {
                 };
                 lines.push(focus_line.to_string());
             }
-            for i in 0..3 {
+            for i in 0..2 {
                 let Some(q) = all[i] else {
                     if i == 0 {
                         lines.push(self.stuck_tip().unwrap_or_else(|| {
@@ -1343,20 +1285,6 @@ impl AppState {
                     if let Some(tip) = self.stuck_tip() {
                         lines.push(format!("    {}", tip));
                     }
-                    if let Some(ref hhmm) = self.sc.forecast_hhmm {
-                        let line = if lang::is_tr() {
-                            format!(
-                                "    Bu hızla 5s kota ~{}'ta biter (yenilenme {})",
-                                hhmm, q.sr
-                            )
-                        } else {
-                            format!(
-                                "    At this pace the 5h quota runs out ~{} (resets {})",
-                                hhmm, q.sr
-                            )
-                        };
-                        lines.push(line);
-                    }
                 }
                 if let Some(ref pool) = q.pool {
                     lines.push(format!(
@@ -1367,9 +1295,6 @@ impl AppState {
                         lang::t("week: ", "hafta: "),
                         fmt_row(pool.wu, &pool.wr)
                     ));
-                }
-                if !q.note.is_empty() {
-                    lines.push(format!("    {}", q.note));
                 }
             }
             lines.push(
@@ -1538,7 +1463,7 @@ impl AppState {
                     };
                     self.sc.set_focus(want_focus);
                     if want_focus && !self.was_over_cards {
-                        self.sc.extra_until = [0.0, 0.0];
+                        self.sc.extra_until = 0.0;
                     }
                     self.update_tip();
                 }
@@ -1565,8 +1490,7 @@ impl AppState {
         if x > WIN_W - self.sc.panel() {
             self.refresh_quota();
             self.refresh_extras();
-            self.sc.show_extra(0, 10.0);
-            self.sc.show_extra(1, 10.0);
+            self.sc.show_extra(10.0);
         } else if self.sc.mascot_rect().contains(x, y) {
             if self.has_wait_target() {
                 let target = self.wait_hwnd as HWND;
@@ -1718,10 +1642,6 @@ unsafe extern "system" fn wnd_proc(
                 app.on_quota_done();
                 return 0;
             }
-            WM_APP_QUICK_DONE => {
-                app.on_quick_done();
-                return 0;
-            }
             WM_APP_EXTRAS_DONE => {
                 app.on_extras_done();
                 return 0;
@@ -1802,6 +1722,22 @@ pub fn run(dir: PathBuf) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defer_reads_for_fullscreen_or_low_ram() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert!(!defer_reads(false, 8 * GB));
+        assert!(defer_reads(true, 8 * GB));
+        assert!(!defer_reads(false, GB));
+        assert!(defer_reads(false, GB / 2));
+        assert!(defer_reads(true, GB));
+        // Limit is 700 MB: just below defers, exactly at it reads.
+        assert!(defer_reads(false, MIN_FREE_RAM - 1));
+        assert!(!defer_reads(false, MIN_FREE_RAM));
+        assert_eq!(MIN_FREE_RAM, 700 * 1024 * 1024);
+        // Unknown RAM (u64::MAX) never defers by itself.
+        assert!(!defer_reads(false, u64::MAX));
+    }
 
     #[test]
     fn turns_on_after_20_min_active_and_10_min_same_pid() {

@@ -6,5 +6,3 @@ __pycache__/
 extras.tmp
 go.tmp
 rs/target/
-history.json
-history.tmp

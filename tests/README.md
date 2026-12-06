@@ -16,7 +16,7 @@ Run from the repository root (`perch/`):
 python tests/parity.py --exe dev.exe
 
 # Run specific sections or individual checks
-python tests/parity.py --exe dev.exe --only A1,A3,C
+python tests/parity.py --exe dev.exe --only A1,A4,C
 python tests/parity.py --exe dev.exe --only A2.round
 
 # Save machine-readable JSON results (for diffing C# vs Rust runs)
@@ -31,7 +31,7 @@ python tests/parity.py --exe Perch.exe --live --perf
 - `--exe <path>` (required): Path to the Perch executable under test.
 - `--live`: Adds single-instance check (`A8`) and live taskbar window checks (`B1`–`B6`) against an already-running Perch process.
 - `--perf`: Adds resource usage sampling (`B7`: working set, private bytes, CPU %, GDI/USER handles). Use `--perf-secs N` to change each sampling window duration (default `5` s).
-- `--only <ids>`: Comma-separated check IDs or section prefixes (e.g., `A1,A3` or `A2.round`).
+- `--only <ids>`: Comma-separated check IDs or section prefixes (e.g., `A1,A4` or `A2.round`).
 - `--json <path>`: Writes `{id: {"status", "detail", "ms"}}` to the given path.
 
 ### Isolation

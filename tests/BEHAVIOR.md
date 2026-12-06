@@ -8,8 +8,8 @@ Each item has an id. `auto` = covered by `tests/parity.py`, `manual` = in the ma
 
 All files live in the exe's own folder (`<dir>`): `state\`, `usage.json`, `extras.json`.
 `PERCH_HOME` (test seam) replaces the user profile folder for the readers: `claude` is looked up at
-`%PERCH_HOME%\.local\bin\claude.exe`, OpenCode at `%PERCH_HOME%\.opencode-cli\opencode\opencode.db` and
-`%PERCH_HOME%\.local\share\opencode\opencode.db`. `agy` is at `%LOCALAPPDATA%\agy\bin\agy.exe`.
+`%PERCH_HOME%\.local\bin\claude.exe`. `agy` is at `%LOCALAPPDATA%\agy\bin\agy.exe`.
+An unknown `--probe` kind (e.g. the removed `go`) exits with code 1.
 
 ### A1 `--hook` (auto)
 Reads one Claude Code hook event (JSON) from stdin and writes `<dir>\state\<session_id>.txt` = `state|detail|unix_seconds|hwnd`
@@ -36,19 +36,6 @@ Claude Code statusLine command. stdin JSON; uses `rate_limits.five_hour` and `ra
   (language from HKCU\Software\Perch `Lang`, see A6).
 - Missing `rate_limits` or either block, malformed JSON, UTF-8 BOM in front → no file written, no output, exit 0 (BOM input with data is accepted).
 
-### A3 `--probe go <out.json>` (auto, fixture DB)
-Reads the OpenCode SQLite DBs read-only. Rows of table `message(id, data)` where `data` JSON has
-`providerID == "opencode-go"`, a numeric `cost`, and `time.created` (ms if > 1e11, else s). Rows from both DB paths are
-merged, de-duplicated by `id`; rows with `created` in the future are ignored.
-- `five_hour`: walk rows by time; a window starts at the first row and a new one starts at the first row ≥ start + 5 h.
-  If now ≥ start + 5 h → `{"percent":100,"spend":0,"limit":12,"resets_at":null,"active":false}`,
-  else spend = sum in [start, start+5h), `percent = max(0, 1 - spend/12) * 100`, `resets_at = start + 18000`, `active:true`.
-- `week`: Monday 00:00 UTC to next Monday; limit 30; `resets_at` = week end.
-- `month`: calendar month in LOCAL time from the 1st 00:00; `{"spend":x,"limit":60}`.
-- `models`: this week's spend per `modelID` (missing → "?"), top 3 by cost, descending.
-- Output: `{"updated": now, "go": {"ok": true, "data": {five_hour, week, month, models}, "error": null}}`; exit 0.
-- No DB at either path → `ok:false`, `data:null`, `error` set, exit 1. A DB without a `message` table → ok with zero spend.
-
 ### A4 `--probe claude <out.json>` (auto, fake claude over a real ConPTY)
 Starts `claude.exe` in a pseudo console 140×50 with env `PERCH_PROBE=1`, `CLAUDE_CODE_CHILD_SESSION=1`, cwd = parent of `<dir>`
 (or `PERCH_CWD`). Up to 25 s: if the last 400 chars of the ANSI-stripped screen contain "Esc to", send ESC, clear, wait 1 s;
@@ -63,7 +50,8 @@ within 400 chars after each, `(\d+)% used` and optional `Resets (…) (` → res
 Starts `agy.exe` 160×50, cwd = user profile. Waits up to 12 s for "shortcuts" or ">" on screen, types `/usage` (50 ms per char) + CR,
 then up to 25 s parses: section headers are lines ending in `…MODELS` (uppercase); in each section
 `Weekly Limit Remaining` and `Five Hour Limit Remaining` blocks give `percent` (`\d+(\.\d+)?%`) and
-`Refreshes in 3d 4h 5m` → `resets_at = now + seconds` (null when absent). Stops early once the first two groups both have a five-hour reset.
+`Refreshes in 3d 4h 5m` → `resets_at = now + seconds` (null when absent). Stops early once the first two groups both have a five-hour reset OR the footer "Within each group" is on screen
+(a full pool shows no "Refreshes in").
 - Output `{"updated": now, "agy": {"ok": true, "groups": [{"group","weekly":{percent,resets_at},"five_hour":{…}}…], "error": null}}`, exit 0.
 - agy missing → `ok:false, error:"agy_missing"`; nothing parsed → `ok:false, error:"timeout"`; exit 1.
 
@@ -94,7 +82,8 @@ Mutex `PerchTaskbarClaude`. A second normal start exits within 2 s with code 0 a
   CPU % over 60 s asleep and over 30 s busy (`tool` state); GDI and USER handle counts at start and after 10 min (no growth).
 
 ## C. Drawing (auto via `--shot`, geometry only)
-Card: width 184, right edge at 916 (4 px margin), y 4..36. Extra cards slide out to its left with a 6 px gap.
+Card: width 184, right edge at 916 (4 px margin), y 4..36. The one extra card (Gemini) slides out to its left with a 6 px gap
+(x 542..726 when fully out).
 Rows: label at card.x+25, bar at card.x+45, 42×5 px, centers at y 13 and 27 of the 40 px row.
 Bar fill = remaining % (100 − used) × 42 px, green when used < 60, amber < 85, red otherwise, grey when stale
 (Claude older than 20 min, extras older than 40 min). A full, fresh bar has a moving shine.
@@ -106,11 +95,15 @@ Checked every 500 ms:
 - Claude read (`claude /usage`, ~300 MB for 4 s) only if: no quota yet and ≥ 5 min since the last try; or Claude Code was busy
   since the last read and ≥ 5 min passed and usage.json is older than 5 min; or state `done` and ≥ 1.5 min and usage.json older
   than 90 s; or a window's reset time has passed since the read and ≥ 2 min; or ≥ 60 min and usage.json older than 1 h.
-- Extras (agy + OpenCode): agy/Antigravity/opencode process seen since the last read and ≥ 10 min; or an extras window reset
+- Extras (agy): agy/Antigravity process seen since the last read and ≥ 3 min; or an extras window reset
   and ≥ 2 min; or ≥ 60 min. Process scan every 5 s, ignoring Perch's own probe.
-- Hovering the cards: DeepSeek only, at most every 30 s. Clicking the cards: all three.
+- Hovering the Claude card only slides out the Gemini card (no read). Clicking the cards refreshes both.
 - A failed provider keeps its last good block in extras.json.
-- Startup: read all, greet, show extra cards for 8 s.
+- Startup: read both, greet, show the extra card for 8 s.
+- Never lag a game or heavy work: every AUTOMATIC read (Claude and extras, incl. the startup read) is skipped for that tick
+  while a full-screen app is in front or free physical RAM is below 700 MB (`defer_reads`); the normal conditions fire again
+  afterwards (a deferred startup read is caught up because no read has happened yet). Reads the user triggers (clicking the
+  cards, menu "Refresh quotas") always run at once. `claude` and `agy` child processes run at IDLE_PRIORITY_CLASS.
 
 ## E. Scene rules (code review item)
 State priority across sessions: wait > tool > think (live = updated < 15 min ago); else `done` if the newest file is < 5 s old,
@@ -120,12 +113,12 @@ Hidden while a full-screen window is in front, the taskbar is vertical or auto-h
 Quota drop ≥ 2 while idle → "Nom! <name> −N%"; Claude 5 h drop > 30 → confetti + "Quota reset!"; crossing 90 % used → warning line.
 
 ## Manual checklist (needs mouse, focus or taskbar settings)
-- M1 Hovering the Claude card slides out Gemini and DeepSeek; leaving hides them after ~1 s.
-- M2 Clicking the card refreshes all three (spinner on cards).
+- M1 Hovering the Claude card slides out Gemini; leaving hides it after ~1 s.
+- M2 Clicking the card refreshes both (spinner on cards).
 - M3 Clicking Claude: hearts + a pet line.
 - M4 Right click menu: Refresh, Tea break, Start with Windows (toggles HKCU Run "Perch"), Language (English/Türkçe), Quit. Turkish labels after switching.
-- M5 Tooltip text (EN/TR) incl. Antigravity Claude/GPT pool and DeepSeek month line.
-- M6 Full-screen video: Perch hides, comes back after.
+- M5 Tooltip text (EN/TR) for Claude and Gemini incl. the Antigravity Claude/GPT pool line.
+- M6 Full-screen video: Perch hides, comes back after; no quota read starts while it is full-screen.
 - M7 Taskbar auto-hide on: Perch hides with it.
 - M8 Hovering a taskbar app (thumbnail preview): Perch does not blink.
 - M9 Eyes follow the mouse; waves when the mouse comes back after 25 s away.

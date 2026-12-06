@@ -50,10 +50,6 @@ fn main() {
     }
 
     if let Some(first) = args.first().map(|s| s.as_str()) {
-        if first == "--quick" {
-            window::quick_read(&dir);
-            std::process::exit(0);
-        }
         if first == "--shot" && args.len() >= 2 {
             lang::set_tr(args.get(2).is_some_and(|s| s == "tr"));
             std::process::exit(draw::render_shots(&dir, &args[1]));

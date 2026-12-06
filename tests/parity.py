@@ -3,7 +3,7 @@
 
 Standard library + ctypes only (Python 3.12+).
 Usage:
-    python tests/parity.py --exe <path to Perch.exe> [--live] [--perf] [--only A1,A3] [--json report.json]
+    python tests/parity.py --exe <path to Perch.exe> [--live] [--perf] [--only A1,A4] [--json report.json]
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -989,239 +988,6 @@ def run_a2(h: Harness) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
-# ---------------- Section A3: --probe go ----------------
-
-def _write_sqlite_rows(db_path: Path, rows: list[tuple[str, dict]]) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists():
-        db_path.unlink()
-    con = sqlite3.connect(str(db_path))
-    try:
-        con.execute("CREATE TABLE message(id TEXT PRIMARY KEY, data TEXT)")
-        con.executemany(
-            "INSERT INTO message(id, data) VALUES (?, ?)",
-            [(rid, json.dumps(data)) for rid, data in rows],
-        )
-        con.commit()
-    finally:
-        con.close()
-
-
-def _expected_go_calc(all_rows: list[tuple[str, dict]], now_ts: float) -> dict:
-    # Deduplicate by id preserving insertion order, filter provider/cost/time/future
-    seen: set[str] = set()
-    items: list[tuple[float, float, str]] = []
-    for rid, d in all_rows:
-        if rid in seen:
-            continue
-        seen.add(rid)
-        if d.get("providerID") != "opencode-go":
-            continue
-        cost = d.get("cost")
-        if cost is None or isinstance(cost, bool) or not isinstance(cost, (int, float)):
-            continue
-        t_obj = d.get("time")
-        if not isinstance(t_obj, dict):
-            continue
-        created = t_obj.get("created")
-        if created is None or isinstance(created, bool) or not isinstance(created, (int, float)):
-            continue
-        ts = float(created)
-        if ts > 1e11:
-            ts /= 1000.0
-        if ts > now_ts:
-            continue
-        model = d.get("modelID")
-        items.append((ts, float(cost), model if isinstance(model, str) else "?"))
-
-    items.sort(key=lambda x: x[0])
-
-    limit5, limitw, limitm = 12.0, 30.0, 60.0
-    if not items:
-        five = {"percent": 100.0, "spend": 0.0, "limit": limit5, "resets_at": None, "active": False}
-    else:
-        start = items[0][0]
-        for ts, _, _ in items:
-            if ts >= start + 18000.0:
-                start = ts
-        if now_ts >= start + 18000.0:
-            five = {"percent": 100.0, "spend": 0.0, "limit": limit5, "resets_at": None, "active": False}
-        else:
-            sp = sum(c for ts, c, _ in items if start <= ts < start + 18000.0)
-            five = {
-                "percent": max(0.0, 1.0 - sp / limit5) * 100.0,
-                "spend": sp,
-                "limit": limit5,
-                "resets_at": start + 18000.0,
-                "active": True,
-            }
-
-    utc_now = datetime.datetime.now(datetime.timezone.utc)
-    week_start_dt = datetime.datetime(utc_now.year, utc_now.month, utc_now.day, tzinfo=datetime.timezone.utc) - datetime.timedelta(
-        days=utc_now.weekday()
-    )
-    ws = week_start_dt.timestamp()
-    we = (week_start_dt + datetime.timedelta(days=7)).timestamp()
-    week_spend = sum(c for ts, c, _ in items if ws <= ts < we)
-    week = {"percent": max(0.0, 1.0 - week_spend / limitw) * 100.0, "spend": week_spend, "limit": limitw, "resets_at": we}
-
-    local_now = datetime.datetime.now()
-    ms = datetime.datetime(local_now.year, local_now.month, 1).timestamp()
-    month_spend = sum(c for ts, c, _ in items if ts >= ms)
-    month = {"spend": month_spend, "limit": limitm}
-
-    per_model: dict[str, float] = {}
-    for ts, c, m in items:
-        if ws <= ts < we:
-            per_model[m] = per_model.get(m, 0.0) + c
-    top3 = sorted(per_model.items(), key=lambda kv: kv[1], reverse=True)[:3]
-    models = [{"model": m, "cost": c} for m, c in top3]
-    return {"five_hour": five, "week": week, "month": month, "models": models}
-
-
-def run_a3(h: Harness) -> None:
-    if not h.want_group("A3"):
-        return
-
-    def test_active() -> None:
-        root, exe, env = h.make_sandbox()
-        try:
-            home = root / "home"
-            db1 = home / ".local" / "share" / "opencode" / "opencode.db"
-            db2 = home / ".opencode-cli" / "opencode" / "opencode.db"
-            out_json = root / "go_active.json"
-
-            now_ts = int(time.time())
-            utc_now = datetime.datetime.now(datetime.timezone.utc)
-            week_start_dt = datetime.datetime(utc_now.year, utc_now.month, utc_now.day, tzinfo=datetime.timezone.utc) - datetime.timedelta(
-                days=utc_now.weekday()
-            )
-            last_week_ts = int(week_start_dt.timestamp()) - 3600
-
-            rows_db1 = [
-                # Prior 5h window (7h ago) -> triggers new window logic
-                ("m_old_win", {"providerID": "opencode-go", "cost": 0.40, "modelID": "model-a", "time": {"created": now_ts - 7 * 3600}}),
-                # New 5h window start (~1h ago, seconds)
-                ("m_win_start", {"providerID": "opencode-go", "cost": 1.50, "modelID": "model-a", "time": {"created": now_ts - 3600}}),
-                # In-window row with ms timestamp
-                ("m_win_ms", {"providerID": "opencode-go", "cost": 2.25, "modelID": "model-b", "time": {"created": (now_ts - 1800) * 1000}}),
-                # Duplicate across both DBs
-                ("m_dup", {"providerID": "opencode-go", "cost": 0.75, "modelID": "model-c", "time": {"created": now_ts - 900}}),
-                # Missing modelID -> "?"
-                ("m_nomodel", {"providerID": "opencode-go", "cost": 0.90, "time": {"created": now_ts - 700}}),
-                # Last week row (excluded from week, included in month if same month)
-                ("m_last_wk", {"providerID": "opencode-go", "cost": 3.50, "modelID": "model-old", "time": {"created": last_week_ts}}),
-                # Future row -> ignored
-                ("m_future", {"providerID": "opencode-go", "cost": 9.99, "modelID": "model-f", "time": {"created": now_ts + 3600}}),
-                # Other provider -> ignored
-                ("m_other", {"providerID": "anthropic", "cost": 5.00, "modelID": "claude", "time": {"created": now_ts - 1200}}),
-                # Missing cost -> ignored
-                ("m_nocost", {"providerID": "opencode-go", "modelID": "model-x", "time": {"created": now_ts - 1100}}),
-            ]
-            rows_db2 = [
-                # Same id as db1 -> must be deduplicated
-                ("m_dup", {"providerID": "opencode-go", "cost": 0.75, "modelID": "model-c", "time": {"created": now_ts - 900}}),
-                # 4th+ model only in second DB
-                ("m_db2_only", {"providerID": "opencode-go", "cost": 0.30, "modelID": "model-d", "time": {"created": now_ts - 500}}),
-            ]
-            _write_sqlite_rows(db1, rows_db1)
-            _write_sqlite_rows(db2, rows_db2)
-
-            r = h.run_exe(exe, ["--probe", "go", str(out_json)], env=env, timeout=10.0)
-            assert r.returncode == 0, f"expected exit 0 got {r.returncode}"
-            got = json.loads(read_text_real(out_json))
-            assert abs(got["updated"] - time.time()) <= 3, f"updated={got['updated']} out of range"
-            go = got["go"]
-            assert go["ok"] is True and go["error"] is None, f"go not ok: {go}"
-            data = go["data"]
-
-            exp = _expected_go_calc(rows_db2 + rows_db1, time.time())
-            fh, efh = data["five_hour"], exp["five_hour"]
-            assert fh["active"] is True, f"expected active=True got {fh}"
-            assert abs(fh["spend"] - efh["spend"]) < 1e-6, f"5h spend exp {efh['spend']} got {fh['spend']}"
-            assert abs(fh["percent"] - efh["percent"]) < 1e-6, f"5h pct exp {efh['percent']} got {fh['percent']}"
-            assert fh["limit"] == 12, f"5h limit {fh['limit']}"
-            assert abs(fh["resets_at"] - efh["resets_at"]) <= 2, f"5h resets_at exp {efh['resets_at']} got {fh['resets_at']}"
-
-            wk, ewk = data["week"], exp["week"]
-            assert abs(wk["spend"] - ewk["spend"]) < 1e-6, f"week spend exp {ewk['spend']} got {wk['spend']}"
-            assert abs(wk["percent"] - ewk["percent"]) < 1e-6, f"week pct exp {ewk['percent']} got {wk['percent']}"
-            assert wk["limit"] == 30
-            assert abs(wk["resets_at"] - ewk["resets_at"]) <= 2
-
-            mo, emo = data["month"], exp["month"]
-            assert abs(mo["spend"] - emo["spend"]) < 1e-6, f"month spend exp {emo['spend']} got {mo['spend']}"
-            assert mo["limit"] == 60
-
-            mods, emods = data["models"], exp["models"]
-            assert len(mods) == 3, f"expected top 3 models, got {len(mods)}: {mods}"
-            for i in range(3):
-                assert mods[i]["model"] == emods[i]["model"], f"model[{i}] exp {emods[i]['model']} got {mods[i]['model']}"
-                assert abs(mods[i]["cost"] - emods[i]["cost"]) < 1e-6, f"model[{i}] cost exp {emods[i]['cost']} got {mods[i]['cost']}"
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    h.run_check("A3.active_and_merge", test_active)
-
-    def test_inactive() -> None:
-        root, exe, env = h.make_sandbox()
-        try:
-            db1 = root / "home" / ".local" / "share" / "opencode" / "opencode.db"
-            out_json = root / "go_inactive.json"
-            now_ts = int(time.time())
-            _write_sqlite_rows(
-                db1,
-                [("m_stale", {"providerID": "opencode-go", "cost": 2.0, "modelID": "model-a", "time": {"created": now_ts - 6 * 3600}})],
-            )
-            r = h.run_exe(exe, ["--probe", "go", str(out_json)], env=env, timeout=10.0)
-            assert r.returncode == 0, f"exit {r.returncode}"
-            got = json.loads(read_text_real(out_json))
-            fh = got["go"]["data"]["five_hour"]
-            assert fh["active"] is False and fh["spend"] == 0 and fh["percent"] == 100 and fh["resets_at"] is None and fh["limit"] == 12, (
-                f"unexpected inactive five_hour: {fh}"
-            )
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    h.run_check("A3.inactive_window", test_inactive)
-
-    def test_no_db() -> None:
-        root, exe, env = h.make_sandbox()
-        try:
-            out_json = root / "go_nodb.json"
-            r = h.run_exe(exe, ["--probe", "go", str(out_json)], env=env, timeout=10.0)
-            assert r.returncode == 1, f"expected exit 1 got {r.returncode}"
-            got = json.loads(read_text_real(out_json))
-            go = got["go"]
-            assert go["ok"] is False and go["data"] is None and bool(go["error"]), f"unexpected no-db output: {go}"
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    h.run_check("A3.no_db", test_no_db)
-
-    def test_no_table() -> None:
-        root, exe, env = h.make_sandbox()
-        try:
-            db1 = root / "home" / ".local" / "share" / "opencode" / "opencode.db"
-            db1.parent.mkdir(parents=True, exist_ok=True)
-            con = sqlite3.connect(str(db1))
-            try:
-                con.execute("CREATE TABLE other(x INT)")
-                con.commit()
-            finally:
-                con.close()
-            out_json = root / "go_notable.json"
-            r = h.run_exe(exe, ["--probe", "go", str(out_json)], env=env, timeout=10.0)
-            assert r.returncode == 0, f"expected exit 0 got {r.returncode}"
-            got = json.loads(read_text_real(out_json))
-            go = got["go"]
-            assert go["ok"] is True and go["data"]["five_hour"]["spend"] == 0 and go["data"]["week"]["spend"] == 0, f"unexpected: {go}"
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-    h.run_check("A3.no_message_table", test_no_table)
-
-
 # ---------------- Section A4: --probe claude ----------------
 
 def run_a4(h: Harness) -> None:
@@ -1486,16 +1252,6 @@ def run_a7_and_c(h: Harness) -> None:
                 ],
                 "error": None,
             },
-            "go": {
-                "ok": True,
-                "data": {
-                    "five_hour": {"percent": 75.0, "spend": 3.0, "limit": 12.0, "resets_at": float(now_ts + 4 * 3600), "active": True},
-                    "week": {"percent": 90.0, "spend": 3.0, "limit": 30.0, "resets_at": float(now_ts + 5 * 86400)},
-                    "month": {"spend": 3.0, "limit": 60.0},
-                    "models": [{"model": "deepseek-v4.1-flash", "cost": 3.0}],
-                },
-                "error": None,
-            },
         }
         (exe.parent / "extras.json").write_text(json.dumps(extras_obj), encoding="utf-8")
 
@@ -1605,9 +1361,10 @@ def run_a7_and_c(h: Harness) -> None:
             assert rows[0 * 40 + 20][600] == bg, "row 0 should not show extra cards"
             # Row 2 (book): Gemini extra card slides out -> non-bg at x=600, y=2*40+20
             assert rows[2 * 40 + 20][600] != bg, "row 2 (book) should show Gemini extra card"
-            # Row 1 (tea): both Gemini and DeepSeek cards slide out -> non-bg at x=600 and x=420
+            # Row 1 (tea): Gemini card slides out -> non-bg at x=600; there is no second extra card,
+            # so x=420 (where DeepSeek used to be) stays background.
             assert rows[1 * 40 + 20][600] != bg, "row 1 (tea) should show Gemini extra card"
-            assert rows[1 * 40 + 20][420] != bg, "row 1 (tea) should show DeepSeek extra card"
+            assert rows[1 * 40 + 20][420] == bg, "row 1 (tea) must show only one extra card"
 
         h.run_check("C.extra_cards", test_extra_cards)
     finally:
@@ -1942,7 +1699,7 @@ def main() -> int:
     parser.add_argument("--exe", required=True, help="Path to Perch executable (e.g. dev.exe or Perch.exe)")
     parser.add_argument("--live", action="store_true", help="Include live checks A8 and B1-B6 against running Perch")
     parser.add_argument("--perf", action="store_true", help="Include B7 performance sampling against running Perch")
-    parser.add_argument("--only", help="Comma-separated test IDs or prefixes to run (e.g. A1,A3,C)")
+    parser.add_argument("--only", help="Comma-separated test IDs or prefixes to run (e.g. A1,A4,C)")
     parser.add_argument("--json", dest="json_path", help="Write JSON report {id: {status, detail, ms}}")
     parser.add_argument("--perf-secs", type=float, default=5.0, help="Sampling window in seconds for each B7 phase (default 5)")
     args = parser.parse_args()
@@ -1957,7 +1714,6 @@ def main() -> int:
     try:
         run_a1(h)
         run_a2(h)
-        run_a3(h)
         run_a4(h)
         run_a5(h)
         run_a6(h)

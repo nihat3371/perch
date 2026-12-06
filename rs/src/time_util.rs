@@ -2,7 +2,7 @@ use std::ptr::null;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
     TzSpecificLocalTimeToSystemTime,
@@ -93,38 +93,6 @@ pub fn format_local_reset(unix_secs: i64, include_day: bool) -> String {
     } else {
         format!("{:02}:{:02}", st.wHour, st.wMinute)
     }
-}
-
-/// Returns (week_start_unix, week_end_unix) for Monday 00:00 UTC .. next Monday 00:00 UTC.
-pub fn utc_week_bounds() -> (f64, f64) {
-    let mut st = unsafe { std::mem::zeroed() };
-    unsafe {
-        GetSystemTime(&mut st);
-    }
-    let days_since_mon = (st.wDayOfWeek as i64 + 6) % 7;
-    st.wHour = 0;
-    st.wMinute = 0;
-    st.wSecond = 0;
-    st.wMilliseconds = 0;
-    let mut ft = unsafe { std::mem::zeroed() };
-    unsafe {
-        SystemTimeToFileTime(&st, &mut ft);
-    }
-    let today_utc = filetime_to_unix(ft);
-    let ws = today_utc - days_since_mon * 86_400;
-    let we = ws + 7 * 86_400;
-    (ws as f64, we as f64)
-}
-
-/// Returns unix timestamp for 1st of current local month 00:00:00.
-pub fn local_month_start_unix() -> f64 {
-    let mut st = current_local_st();
-    st.wDay = 1;
-    st.wHour = 0;
-    st.wMinute = 0;
-    st.wSecond = 0;
-    st.wMilliseconds = 0;
-    local_st_to_unix(&st).unwrap_or(0) as f64
 }
 
 pub fn add_local_day(st: &SYSTEMTIME) -> Option<SYSTEMTIME> {

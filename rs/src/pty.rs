@@ -17,7 +17,8 @@ use windows_sys::Win32::System::StationsAndDesktops::CreateDesktopW;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
     TerminateProcess, UpdateProcThreadAttribute, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    EXTENDED_STARTUPINFO_PRESENT, IDLE_PRIORITY_CLASS, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
@@ -141,7 +142,7 @@ impl Pty {
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | IDLE_PRIORITY_CLASS,
                 env_block.as_ptr() as *const c_void,
                 cwd_ptr,
                 &si.StartupInfo,

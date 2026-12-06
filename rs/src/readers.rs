@@ -1,19 +1,15 @@
-use std::collections::{HashMap, HashSet};
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-use crate::lang::{to_wide, MONTHS_EN};
+use crate::lang::MONTHS_EN;
 use crate::pty::Pty;
-use crate::time_util::{local_month_start_unix, now_unix_f64, now_unix_secs, utc_week_bounds};
+use crate::time_util::{now_unix_f64, now_unix_secs};
 
 // ---------------- Paths ----------------
 
@@ -40,24 +36,8 @@ pub fn agy_path() -> PathBuf {
     local.join("agy\\bin\\agy.exe")
 }
 
-pub fn db_paths() -> [PathBuf; 2] {
-    let home = user_profile();
-    [
-        home.join(".opencode-cli\\opencode\\opencode.db"),
-        home.join(".local\\share\\opencode\\opencode.db"),
-    ]
-}
-
 pub fn has_agy() -> bool {
     agy_path().is_file()
-}
-
-pub fn has_go() -> bool {
-    db_paths().iter().any(|p| p.is_file())
-}
-
-pub fn has_extras() -> bool {
-    has_agy() || has_go()
 }
 
 // ---------------- ANSI Strippers ----------------
@@ -623,8 +603,10 @@ pub fn read_agy_block(timeout_secs: f64) -> Value {
 
     let mut groups = parse_agy(&strip_agy_ansi(&pty.text()), now_unix_f64());
     while sw.elapsed().as_secs_f64() < timeout_secs {
-        groups = parse_agy(&strip_agy_ansi(&pty.text()), now_unix_f64());
-        if has_agy_resets(&groups) {
+        let screen = strip_agy_ansi(&pty.text());
+        groups = parse_agy(&screen, now_unix_f64());
+        // The footer is drawn after every group, so the screen is complete (a full pool shows no "Refreshes in").
+        if has_agy_resets(&groups) || (groups.len() >= 2 && screen.contains("Within each group")) {
             break;
         }
         thread::sleep(Duration::from_millis(250));
@@ -638,413 +620,9 @@ pub fn read_agy_block(timeout_secs: f64) -> Value {
     }
 }
 
-// ---------------- OpenCode Go Reader (winsqlite3.dll) ----------------
-
-const SQLITE_OK: c_int = 0;
-const SQLITE_BUSY: c_int = 5;
-const SQLITE_LOCKED: c_int = 6;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_DONE: c_int = 101;
-const SQLITE_OPEN_READONLY: c_int = 1;
-const SQLITE_OPEN_URI: c_int = 0x40;
-
-struct SqliteApi {
-    open_v2: unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int,
-    busy_timeout: unsafe extern "system" fn(*mut c_void, c_int) -> c_int,
-    prepare_v2: unsafe extern "system" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int,
-    step: unsafe extern "system" fn(*mut c_void) -> c_int,
-    column_text: unsafe extern "system" fn(*mut c_void, c_int) -> *const u8,
-    column_bytes: unsafe extern "system" fn(*mut c_void, c_int) -> c_int,
-    finalize: unsafe extern "system" fn(*mut c_void) -> c_int,
-    close: unsafe extern "system" fn(*mut c_void) -> c_int,
-    errmsg: unsafe extern "system" fn(*mut c_void) -> *const c_char,
-}
-
-unsafe impl Sync for SqliteApi {}
-unsafe impl Send for SqliteApi {}
-
-static SQLITE: OnceLock<Option<SqliteApi>> = OnceLock::new();
-
-fn sqlite() -> Option<&'static SqliteApi> {
-    SQLITE
-        .get_or_init(|| unsafe {
-            let name = to_wide("winsqlite3.dll");
-            let h = LoadLibraryW(name.as_ptr());
-            if h.is_null() {
-                return None;
-            }
-            macro_rules! sym {
-                ($s:literal) => {{
-                    let p = GetProcAddress(h, concat!($s, "\0").as_ptr());
-                    if p.is_none() {
-                        return None;
-                    }
-                    std::mem::transmute(p.unwrap())
-                }};
-            }
-            Some(SqliteApi {
-                open_v2: sym!("sqlite3_open_v2"),
-                busy_timeout: sym!("sqlite3_busy_timeout"),
-                prepare_v2: sym!("sqlite3_prepare_v2"),
-                step: sym!("sqlite3_step"),
-                column_text: sym!("sqlite3_column_text"),
-                column_bytes: sym!("sqlite3_column_bytes"),
-                finalize: sym!("sqlite3_finalize"),
-                close: sym!("sqlite3_close"),
-                errmsg: sym!("sqlite3_errmsg"),
-            })
-        })
-        .as_ref()
-}
-
-struct GoRow {
-    id: Option<String>,
-    model: Option<String>,
-    cost: f64,
-    time: f64,
-}
-
-unsafe fn col_text(api: &SqliteApi, stmt: *mut c_void, col: c_int) -> Option<String> {
-    let p = (api.column_text)(stmt, col);
-    if p.is_null() {
-        return None;
-    }
-    let len = (api.column_bytes)(stmt, col);
-    if len <= 0 {
-        return Some(String::new());
-    }
-    let slice = std::slice::from_raw_parts(p, len as usize);
-    Some(String::from_utf8_lossy(slice).into_owned())
-}
-
-unsafe fn sqlite_err(api: &SqliteApi, db: *mut c_void, rc: c_int) -> String {
-    if !db.is_null() {
-        let p = (api.errmsg)(db);
-        if !p.is_null() {
-            let mut len = 0usize;
-            while len < 1024 && *p.add(len) != 0 {
-                len += 1;
-            }
-            if len > 0 {
-                let slice = std::slice::from_raw_parts(p as *const u8, len);
-                return String::from_utf8_lossy(slice).into_owned();
-            }
-        }
-    }
-    format!("sqlite error {}", rc)
-}
-
-fn is_locked(rc: c_int, msg: &str) -> bool {
-    rc == SQLITE_BUSY || rc == SQLITE_LOCKED || msg.to_ascii_lowercase().contains("locked")
-}
-
-fn read_go_db(path: &Path) -> Result<Vec<GoRow>, String> {
-    let api = sqlite().ok_or_else(|| "winsqlite3.dll unavailable".to_string())?;
-    let p_str = path.to_string_lossy();
-    let uri = format!(
-        "file:{}?mode=ro",
-        p_str
-            .replace('\\', "/")
-            .replace('%', "%25")
-            .replace('?', "%3F")
-            .replace('#', "%23")
-    );
-    let uri_c = CString::new(uri).map_err(|_| "invalid path".to_string())?;
-    let sql_check = CString::new("select 1 from sqlite_master where type='table' and name='message'").unwrap();
-    let sql_fast = CString::new(
-        "select id, json_extract(data,'$.cost'), json_extract(data,'$.time.created'), json_extract(data,'$.modelID') from message \
-         where json_extract(data,'$.providerID')='opencode-go' and json_extract(data,'$.cost') is not null and json_extract(data,'$.time.created') is not null",
-    )
-    .unwrap();
-    let sql_fallback = CString::new("select id, data from message").unwrap();
-
-    for attempt in 0..3 {
-        unsafe {
-            let mut db: *mut c_void = null_mut();
-            let mut stmt: *mut c_void = null_mut();
-
-            let cleanup = |stmt: *mut c_void, db: *mut c_void| {
-                if !stmt.is_null() {
-                    (api.finalize)(stmt);
-                }
-                if !db.is_null() {
-                    (api.close)(db);
-                }
-            };
-
-            let mut rc = (api.open_v2)(
-                uri_c.as_ptr(),
-                &mut db,
-                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
-                null(),
-            );
-            if rc != SQLITE_OK {
-                let err = sqlite_err(api, db, rc);
-                cleanup(stmt, db);
-                if is_locked(rc, &err) && attempt < 2 {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                return Err(err);
-            }
-            (api.busy_timeout)(db, 2000);
-
-            rc = (api.prepare_v2)(db, sql_check.as_ptr(), -1, &mut stmt, null_mut());
-            if rc != SQLITE_OK {
-                let err = sqlite_err(api, db, rc);
-                cleanup(stmt, db);
-                if is_locked(rc, &err) && attempt < 2 {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                return Err(err);
-            }
-            rc = (api.step)(stmt);
-            (api.finalize)(stmt);
-            stmt = null_mut();
-            if rc == SQLITE_DONE {
-                cleanup(stmt, db);
-                return Ok(Vec::new());
-            }
-            if rc != SQLITE_ROW {
-                let err = sqlite_err(api, db, rc);
-                cleanup(stmt, db);
-                if is_locked(rc, &err) && attempt < 2 {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                return Err(err);
-            }
-
-            // Fast path with JSON1
-            rc = (api.prepare_v2)(db, sql_fast.as_ptr(), -1, &mut stmt, null_mut());
-            if rc == SQLITE_OK {
-                let mut fast = Vec::new();
-                loop {
-                    rc = (api.step)(stmt);
-                    if rc != SQLITE_ROW {
-                        break;
-                    }
-                    let Some(cost_s) = col_text(api, stmt, 1) else { continue };
-                    let Some(created_s) = col_text(api, stmt, 2) else { continue };
-                    let Ok(cost) = cost_s.trim().parse::<f64>() else { continue };
-                    let Ok(mut created) = created_s.trim().parse::<f64>() else { continue };
-                    if created > 1e11 {
-                        created /= 1000.0;
-                    }
-                    fast.push(GoRow {
-                        id: col_text(api, stmt, 0),
-                        cost,
-                        time: created,
-                        model: col_text(api, stmt, 3),
-                    });
-                }
-                if rc == SQLITE_DONE {
-                    cleanup(stmt, db);
-                    return Ok(fast);
-                }
-                let ferr = sqlite_err(api, db, rc);
-                cleanup(stmt, db);
-                if is_locked(rc, &ferr) && attempt < 2 {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                return Err(ferr);
-            }
-            if !stmt.is_null() {
-                (api.finalize)(stmt);
-                stmt = null_mut();
-            }
-
-            // Fallback without JSON1
-            rc = (api.prepare_v2)(db, sql_fallback.as_ptr(), -1, &mut stmt, null_mut());
-            if rc != SQLITE_OK {
-                let err = sqlite_err(api, db, rc);
-                cleanup(stmt, db);
-                if is_locked(rc, &err) && attempt < 2 {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                return Err(err);
-            }
-            let mut rows = Vec::new();
-            loop {
-                rc = (api.step)(stmt);
-                if rc != SQLITE_ROW {
-                    break;
-                }
-                let rid = col_text(api, stmt, 0);
-                let Some(data) = col_text(api, stmt, 1) else { continue };
-                if !data.contains("opencode-go") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
-                let Some(obj) = v.as_object() else { continue };
-                if obj.get("providerID").and_then(|x| x.as_str()) != Some("opencode-go") {
-                    continue;
-                }
-                let Some(cost) = obj.get("cost").and_then(|x| x.as_f64()) else { continue };
-                let Some(mut created) = obj
-                    .get("time")
-                    .and_then(|t| t.get("created"))
-                    .and_then(|x| x.as_f64())
-                else {
-                    continue;
-                };
-                if created > 1e11 {
-                    created /= 1000.0;
-                }
-                let model = obj.get("modelID").and_then(|x| x.as_str()).map(String::from);
-                rows.push(GoRow {
-                    id: rid,
-                    cost,
-                    time: created,
-                    model,
-                });
-            }
-            if rc != SQLITE_DONE {
-                let err = sqlite_err(api, db, rc);
-                cleanup(stmt, db);
-                if is_locked(rc, &err) && attempt < 2 {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-                return Err(err);
-            }
-            cleanup(stmt, db);
-            return Ok(rows);
-        }
-    }
-    Ok(Vec::new())
-}
-
-fn percent(spend: f64, limit: f64) -> f64 {
-    if limit > 0.0 {
-        (1.0 - spend / limit).max(0.0) * 100.0
-    } else {
-        0.0
-    }
-}
-
-pub fn read_go_block() -> Value {
-    let mut rows: Vec<GoRow> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut opened = 0usize;
-    let mut last_error: Option<String> = None;
-
-    for path in db_paths() {
-        match read_go_db(&path) {
-            Ok(got) => {
-                opened += 1;
-                for r in got {
-                    if let Some(ref id) = r.id {
-                        if !seen.insert(id.clone()) {
-                            continue;
-                        }
-                    }
-                    rows.push(r);
-                }
-            }
-            Err(e) => {
-                last_error = Some(e);
-            }
-        }
-    }
-
-    if opened == 0 {
-        return json!({
-            "ok": false,
-            "data": null,
-            "error": last_error.unwrap_or_else(|| "db_missing".to_string())
-        });
-    }
-
-    let now_epoch = now_unix_f64();
-    let mut items: Vec<GoRow> = rows.into_iter().filter(|r| r.time <= now_epoch).collect();
-    items.sort_by(|a, b| a.time.total_cmp(&b.time));
-
-    let limit5 = 12.0;
-    let limit_w = 30.0;
-
-    let five = if items.is_empty() {
-        json!({ "percent": 100.0, "spend": 0.0, "limit": limit5, "resets_at": null, "active": false })
-    } else {
-        let mut start = items[0].time;
-        for it in &items {
-            if it.time >= start + 18_000.0 {
-                start = it.time;
-            }
-        }
-        if now_epoch >= start + 18_000.0 {
-            json!({ "percent": 100.0, "spend": 0.0, "limit": limit5, "resets_at": null, "active": false })
-        } else {
-            let spend: f64 = items
-                .iter()
-                .filter(|it| it.time >= start && it.time < start + 18_000.0)
-                .map(|it| it.cost)
-                .sum();
-            json!({
-                "percent": percent(spend, limit5),
-                "spend": spend,
-                "limit": limit5,
-                "resets_at": start + 18_000.0,
-                "active": true
-            })
-        }
-    };
-
-    let (ws, we) = utc_week_bounds();
-    let week_spend: f64 = items
-        .iter()
-        .filter(|it| it.time >= ws && it.time < we)
-        .map(|it| it.cost)
-        .sum();
-    let week = json!({
-        "percent": percent(week_spend, limit_w),
-        "spend": week_spend,
-        "limit": limit_w,
-        "resets_at": we
-    });
-
-    let ms = local_month_start_unix();
-    let mut month_spend = 0.0;
-    let mut per: HashMap<String, f64> = HashMap::new();
-    for it in &items {
-        if it.time >= ms {
-            month_spend += it.cost;
-        }
-        if it.time >= ws && it.time < we {
-            let m = it.model.clone().unwrap_or_else(|| "?".to_string());
-            *per.entry(m).or_insert(0.0) += it.cost;
-        }
-    }
-    let mut top: Vec<(String, f64)> = per.into_iter().collect();
-    top.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let models: Vec<Value> = top
-        .into_iter()
-        .take(3)
-        .map(|(m, c)| json!({ "model": m, "cost": c }))
-        .collect();
-
-    let month = json!({ "spend": month_spend, "limit": 60.0 });
-    let data = json!({
-        "five_hour": five,
-        "week": week,
-        "month": month,
-        "models": models
-    });
-    json!({ "ok": true, "data": data, "error": null })
-}
-
-pub fn read_go_json() -> String {
-    let obj = json!({ "updated": now_unix_f64(), "go": read_go_block() });
-    obj.to_string()
-}
-
 pub fn read_extras_json() -> String {
-    let go = read_go_block();
     let agy = read_agy_block(25.0);
-    let obj = json!({ "updated": now_unix_f64(), "agy": agy, "go": go });
+    let obj = json!({ "updated": now_unix_f64(), "agy": agy });
     obj.to_string()
 }
 
@@ -1068,13 +646,6 @@ pub fn probe(exe_dir: &Path, kind: &str, out_path: &str) -> i32 {
             let agy = read_agy_block(25.0);
             let ok = agy.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let obj = json!({ "updated": now_unix_f64(), "agy": agy });
-            let _ = fs::write(out_path, obj.to_string().as_bytes());
-            if ok { 0 } else { 1 }
-        }
-        "go" => {
-            let go = read_go_block();
-            let ok = go.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            let obj = json!({ "updated": now_unix_f64(), "go": go });
             let _ = fs::write(out_path, obj.to_string().as_bytes());
             if ok { 0 } else { 1 }
         }

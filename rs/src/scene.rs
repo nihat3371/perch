@@ -36,7 +36,7 @@ pub const CONF: [Rgb; 5] = [
     Rgb::new(110, 170, 240),
     Rgb::new(230, 120, 190),
 ];
-pub const NAMES: [&str; 3] = ["Claude", "Gemini", "DeepSeek"];
+pub const NAMES: [&str; 2] = ["Claude", "Gemini"];
 pub const SPIN: [char; 10] = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
 
 pub fn think_words() -> &'static [&'static str] {
@@ -276,8 +276,7 @@ pub struct Scene {
     pub detail: String,
     pub busy: i32,
     pub q: Option<Quota>,
-    pub extra: [Option<Quota>; 2],
-    pub forecast_hhmm: Option<String>,
+    pub extra: Option<Quota>,
     pub refreshing: bool,
     pub extra_refreshing: bool,
     pub focus: bool,
@@ -310,8 +309,8 @@ pub struct Scene {
     pub bf_y: f32,
     pub bf_dir: f32,
     pub parts: Vec<Particle>,
-    pub extra_until: [f64; 2],
-    pub vis: [f32; 2],
+    pub extra_until: f64,
+    pub vis: f32,
     pub stars: [(f32, f32); 22],
     rnd: NetRandom,
 }
@@ -332,8 +331,7 @@ impl Scene {
             detail: String::new(),
             busy: 0,
             q: None,
-            extra: [None, None],
-            forecast_hhmm: None,
+            extra: None,
             refreshing: false,
             extra_refreshing: false,
             focus: false,
@@ -366,27 +364,20 @@ impl Scene {
             bf_y: 0.0,
             bf_dir: 0.0,
             parts: Vec::new(),
-            extra_until: [0.0, 0.0],
-            vis: [0.0, 0.0],
+            extra_until: 0.0,
+            vis: 0.0,
             stars,
             rnd: NetRandom::new(seed),
         }
     }
 
     pub fn panel(&self) -> i32 {
-        let mut n = 0.0f32;
-        for i in 0..2 {
-            if self.extra[i].is_some() {
-                n += ease(self.vis[i]);
-            }
-        }
+        let n = if self.extra.is_some() { ease(self.vis) } else { 0.0 };
         (202.0 + n * 190.0) as i32
     }
 
-    pub fn show_extra(&mut self, i: usize, secs: f64) {
-        if i < 2 {
-            self.extra_until[i] = self.extra_until[i].max(self.t + secs);
-        }
+    pub fn show_extra(&mut self, secs: f64) {
+        self.extra_until = self.extra_until.max(self.t + secs);
     }
 
     fn lo(&self) -> f32 {
@@ -414,8 +405,7 @@ impl Scene {
         still
             && self.parts.is_empty()
             && (self.focus || self.say.is_none())
-            && self.vis[0] == 0.0
-            && self.vis[1] == 0.0
+            && self.vis == 0.0
     }
 
     pub fn set_focus(&mut self, on: bool) {
@@ -596,7 +586,7 @@ impl Scene {
             at: self.t,
         });
         if card > 0 {
-            self.show_extra(card - 1, 25.0);
+            self.show_extra(25.0);
         }
         if amount >= 2 && self.state == "idle" && self.say.is_none() {
             let msg = format!("Nom! {} −{}", NAMES[card], lang::pct(amount));
@@ -706,17 +696,15 @@ impl Scene {
         if self.say.is_some() && self.t > self.say_until {
             self.say = None;
         }
-        for k in 0..2 {
-            let target = if self.extra[k].is_some() && self.t < self.extra_until[k] {
-                1.0f32
-            } else {
-                0.0f32
-            };
-            if target > self.vis[k] {
-                self.vis[k] = (self.vis[k] + dtf / 0.35).min(1.0);
-            } else if target < self.vis[k] {
-                self.vis[k] = (self.vis[k] - dtf / 0.35).max(0.0);
-            }
+        let target = if self.extra.is_some() && self.t < self.extra_until {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        if target > self.vis {
+            self.vis = (self.vis + dtf / 0.35).min(1.0);
+        } else if target < self.vis {
+            self.vis = (self.vis - dtf / 0.35).max(0.0);
         }
         let hi = self.hi() as f64;
         if self.mx > hi {
