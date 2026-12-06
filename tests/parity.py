@@ -1367,6 +1367,44 @@ def run_a7_and_c(h: Harness) -> None:
             assert rows[1 * 40 + 20][420] == bg, "row 1 (tea) must show only one extra card"
 
         h.run_check("C.extra_cards", test_extra_cards)
+
+        def test_logos() -> str:
+            _, _, _, rows = ensure_shot1()
+            # Claude card (row 0, sleep): tiny mascot around x = 732+13, y mid: body color + two dark eye pixels
+            body = (217, 119, 87)
+            cx = 732 + 13
+            patch = [rows[y][x] for y in range(16, 25) for x in range(cx - 6, cx + 6)]
+            assert patch.count(body) >= 30, f"Claude card logo: only {patch.count(body)} body-color px"
+            assert sum(1 for c in patch if max(c) < 40) >= 2, "Claude card logo: eyes missing"
+            # Gemini card (row 2, book): sparkle is bluish/lavender (b > r + 40) near x = 542+13
+            gx = 542 + 13
+            blue = sum(
+                1 for y in range(2 * 40 + 14, 2 * 40 + 27) for x in range(gx - 7, gx + 7)
+                if rows[y][x][2] > rows[y][x][0] + 40
+            )
+            assert blue >= 8, f"Gemini card logo: only {blue} bluish px"
+            return f"claude body px={patch.count(body)}, gemini bluish px={blue}"
+
+        h.run_check("C.logos", test_logos)
+
+        def test_min_fill() -> str:
+            # 2 % left shows a rounded dot at least 5 px wide; 0 % left stays empty
+            (exe.parent / "usage.json").write_text(
+                f'{{"session": {{"used": 98, "reset": "{r5}"}}, "week": {{"used": 100, "reset": "{r7}"}}, '
+                f'"at": {now_ts}, "src": "statusline"}}',
+                encoding="utf-8",
+            )
+            shot_min = root / "shot_min.png"
+            r = h.run_exe(exe, ["--shot", str(shot_min)], env=env, timeout=15.0)
+            assert r.returncode == 0, f"--shot exit {r.returncode}"
+            _, _, _, rows = decode_png(shot_min)
+            f5 = measure_bar_fill(rows, 732 + 45, 13, 42)
+            fw = measure_bar_fill(rows, 732 + 45, 27, 42)
+            assert 4 <= f5 <= 6, f"2% bar expected ~5 px got {f5}"
+            assert fw == 0, f"0% bar expected empty got {fw}"
+            return f"2%->{f5}px, 0%->{fw}px"
+
+        h.run_check("C.min_fill", test_min_fill)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

@@ -72,6 +72,12 @@ impl Quota {
         gemini
     }
 
+    /// Row 0 (5h) or 1 (week): its reset time has passed since this reading, so that window is fresh again.
+    pub fn row_reset(&self, row: usize) -> bool {
+        let r = if row == 0 { &self.sr } else { &self.wr };
+        reset_at(r, self.at).is_some_and(|t| t <= now_unix_secs())
+    }
+
     pub fn reset_since(&self) -> bool {
         let now = now_unix_secs();
         for r in [&self.sr, &self.wr] {
@@ -185,9 +191,10 @@ pub fn reset_at(reset: &str, from_unix: i64) -> Option<i64> {
     None
 }
 
-pub fn left_text(reset: &str) -> String {
+/// Countdown to a reset text, anchored at the reading time `at` (a past reset reads "now", never "tomorrow").
+pub fn left_text(reset: &str, at: i64) -> String {
     let now_f = now_unix_f64();
-    let Some(rt) = reset_at(reset, now_f.ceil() as i64) else {
+    let Some(rt) = reset_at(reset, at) else {
         return String::new();
     };
     let diff = rt as f64 - now_f;

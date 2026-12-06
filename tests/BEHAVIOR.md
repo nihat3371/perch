@@ -58,9 +58,10 @@ then up to 25 s parses: section headers are lines ending in `…MODELS` (upperca
 ### A6 `--lang tr|en` (auto, restores the user's value afterwards)
 Writes HKCU\Software\Perch `Lang` = "tr" or "en" and exits. Default (no value) is English.
 
-### A7 `--shot <out.png> [tr]` (auto)
+### A7 `--shot <out.png> [tr|en] [busy]` (auto)
 Renders 14 rows of 920×40 (sleep, tea, book, butterfly, wave, think, tool, wait, done, pet, yawn, bubbles, star, focus; 920×560) into one PNG, using
-`<dir>\usage.json` and `extras.json`; no window. `tr` forces Turkish. Checked by geometry, not by exact pixels (see C).
+`<dir>\usage.json` and `extras.json`; no window. `tr` forces Turkish. `busy` (third arg, e.g. `--shot out.png en busy`) marks both cards as refreshing at a fixed t where the logo hop and
+the shimmer sweep are mid-way, and slides the Gemini card out in every row (visual check only). Checked by geometry, not by exact pixels (see C).
 
 ### A8 Single instance (auto, only while a Perch is already running)
 Mutex `PerchTaskbarClaude`. A second normal start exits within 2 s with code 0 and shows nothing.
@@ -85,10 +86,16 @@ Mutex `PerchTaskbarClaude`. A second normal start exits within 2 s with code 0 a
 Card: width 184, right edge at 916 (4 px margin), y 4..36. The one extra card (Gemini) slides out to its left with a 6 px gap
 (x 542..726 when fully out).
 Rows: label at card.x+25, bar at card.x+45, 42×5 px, centers at y 13 and 27 of the 40 px row.
-Bar fill = remaining % (100 − used) × 42 px, green when used < 60, amber < 85, red otherwise, grey when stale
-(Claude older than 20 min, extras older than 40 min). A full, fresh bar has a moving shine.
-Countdown text right of the bar; percent right-aligned at card.right − 6. Turkish shows "%84", English "84%".
-Checks: bar fill length per row and card count/positions match the reference within 1 px; mascot body color (217,119,87) is present in every row.
+Bar fill = remaining % (100 − used) × 42 px, but when 0 < left < 100 at least 5 px (the bar height: 2 % shows a small rounded dot; 0 % stays empty), green when used < 60, amber < 85, red otherwise, grey when stale
+(Claude older than 20 min, extras older than 40 min). A full, fresh bar has a moving shine. When a row has a drop badge the fill tweens from the old value (left + amount) to the new one over 0.6 s
+(ease-out), then is exact; `--shot` renders the `tea` row (which has drop badges) 0.64 s after the change so it shows the settled value.
+The percent text fades from the delta color (red/green) back to its normal color (fg, dim when stale) over the badge's 3.5 s.
+Logos (left of the labels, centered at card.x+13): Claude card = Perch's tiny mascot, 11×8 px of filled rects (body, two 1 px eyes, side arms, 4 legs, no AA);
+Gemini card = four-point sparkle (~11 px, anti-aliased path, light-blue → lavender diagonal gradient). Stale cards draw both at ~55 %.
+Refreshing card (`busy`): the logo hops −round(2·|sin(6t)|) px and both bar tracks show a 14 px white shimmer (alpha ~110) sweeping the 42 px track
+(period 0.9 s, row 2 trails by 0.15 s). No spinner arc. A missing percent shows "…" while refreshing.
+Countdown text right of the bar; percent right-aligned at card.right − 6. Turkish shows "%84", English "84%". The countdown is anchored at the reading time: once a row's reset has passed it reads `now` and the bar shows that window full (0% used) until the next read.
+Checks: bar fill length per row and card count/positions match the reference within 1 px; mascot body color (217,119,87) is present in every row; the Claude logo shows body color + dark eyes, the Gemini logo is bluish; a 2 % bar is ≥ 5 px.
 
 ## D. Quota scheduling (code review item; too slow to test black-box)
 Checked every 500 ms:

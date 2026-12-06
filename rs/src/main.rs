@@ -52,7 +52,7 @@ fn main() {
     if let Some(first) = args.first().map(|s| s.as_str()) {
         if first == "--shot" && args.len() >= 2 {
             lang::set_tr(args.get(2).is_some_and(|s| s == "tr"));
-            std::process::exit(draw::render_shots(&dir, &args[1]));
+            std::process::exit(draw::render_shots(&dir, &args[1], args.get(3).is_some_and(|s| s == "busy")));
         }
     }
 

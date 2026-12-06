@@ -4,11 +4,11 @@ use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Graphics::GdiPlus::{
     CombineModeIntersect, CombineModeReplace, FillModeAlternate, FontStyleBold, FontStyleRegular,
-    GdipAddPathArc, GdipBeginContainer2, GdipClosePathFigure, GdipCreateBitmapFromScan0,
+    GdipAddPathArc, GdipAddPathBezier, GdipBeginContainer2, GdipClosePathFigure, GdipCreateBitmapFromScan0,
     GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateLineBrushFromRect, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawArc, GdipDrawEllipse, GdipDrawLines,
+    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawEllipse, GdipDrawLines,
     GdipDrawPath, GdipDrawString, GdipEndContainer, GdipFillEllipse, GdipFillPath,
     GdipFillPolygon2, GdipFillRectangle, GdipGetImageGraphicsContext, GdipGraphicsClear,
     GdipMeasureString, GdipRestoreGraphics, GdipSaveGraphics, GdipSaveImageToFile,
@@ -16,7 +16,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint,
     GdipTranslateWorldTransform, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
     GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen,
-    GpSolidFill, GpStringFormat, LinearGradientModeHorizontal, MatrixOrderPrepend, PointF, RectF,
+    GpSolidFill, GpStringFormat, LinearGradientModeBackwardDiagonal, WrapModeTileFlipXY, LinearGradientModeHorizontal, MatrixOrderPrepend, PointF, RectF,
     SmoothingModeAntiAlias, SmoothingModeNone, StringAlignmentCenter, StringAlignmentFar,
     TextRenderingHintClearTypeGridFit, UnitPoint, UnitWorld, WrapModeTile,
 };
@@ -87,7 +87,6 @@ pub struct DrawRes {
     f_label: *mut GpFont,
     f_pct: *mut GpFont,
     f_cd: *mut GpFont,
-    f_glyph11: *mut GpFont,
     f_bang: *mut GpFont,
     f_heart: *mut GpFont,
     fmt_default: *mut GpStringFormat,
@@ -124,7 +123,6 @@ impl DrawRes {
             let f_label = create_font(fam_ui, 8.5, FontStyleRegular);
             let f_pct = create_font(fam_semi, 9.5, FontStyleRegular);
             let f_cd = create_font(fam_semi, 8.0, FontStyleRegular);
-            let f_glyph11 = create_font(fam_sym, 11.0, FontStyleBold);
             let f_bang = create_font(fam_ui, 11.0, FontStyleBold);
             let f_heart = create_font(fam_sym, 8.0, FontStyleRegular);
 
@@ -154,7 +152,6 @@ impl DrawRes {
                 f_label,
                 f_pct,
                 f_cd,
-                f_glyph11,
                 f_bang,
                 f_heart,
                 fmt_default,
@@ -175,7 +172,6 @@ impl Drop for DrawRes {
                 self.f_label,
                 self.f_pct,
                 self.f_cd,
-                self.f_glyph11,
                 self.f_bang,
                 self.f_heart,
             ] {
@@ -974,6 +970,91 @@ unsafe fn draw_quota(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &DrawRes)
     }
 }
 
+fn lerp_rgb(a: Rgb, b: Rgb, f: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+    Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
+}
+
+/// Card logo centered at (cx, cy): Perch's tiny mascot (card 0) or Gemini's sparkle (others).
+unsafe fn draw_logo(g: *mut GpGraphics, card: usize, cx: f32, cy: f32, stale: bool, card_bg: Rgb) {
+    if card == 0 {
+        // The big mascot scaled down to a 10x7 cell grid at 2 px per cell (20x14 px), filled rects only,
+        // no anti-aliasing. Stale = colors faded toward the card.
+        //   .BBBBBBBB.
+        //   .BBEBBEBB.
+        //   BBBEBBEBBB
+        //   BBBBBBBBBB
+        //   .BBBBBBBB.
+        //   .BBBBBBBB.
+        //   .L.L..L.L.
+        GdipSetSmoothingMode(g, SmoothingModeNone);
+        let f = |c: Rgb| if stale { lerp_rgb(c, card_bg, 0.45) } else { c };
+        let (bb, lb, eb) = (
+            solid_brush(argb(255, f(BODY))),
+            solid_brush(argb(255, f(LEG))),
+            solid_brush(argb(255, f(EYE))),
+        );
+        let (x, y) = (cx.round() - 10.0, cy.round() - 7.0);
+        let r = |b: *mut GpSolidFill, col: f32, row: f32, w: f32, h: f32| {
+            GdipFillRectangle(g, b as *mut GpBrush, x + col * 2.0, y + row * 2.0, w * 2.0, h * 2.0)
+        };
+        r(bb, 1.0, 0.0, 8.0, 6.0); // body
+        r(bb, 0.0, 2.0, 10.0, 2.0); // arms
+        for col in [1.0f32, 3.0, 6.0, 8.0] {
+            r(lb, col, 6.0, 1.0, 1.0); // legs, in two pairs like the big mascot
+        }
+        r(eb, 3.0, 1.0, 1.0, 2.0); // eyes
+        r(eb, 6.0, 1.0, 1.0, 2.0);
+        for b in [bb, lb, eb] {
+            GdipDeleteBrush(b as *mut GpBrush);
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    } else {
+        // four-point sparkle, concave sides, blue core with glowing top-right / bottom-left tips
+        let r = 8.5f32;
+        let a = if stale { 140 } else { 255 };
+        let mut p: *mut GpPath = null_mut();
+        GdipCreatePath(FillModeAlternate, &mut p);
+        let tips = [(0.0f32, -r), (r, 0.0), (0.0, r), (-r, 0.0), (0.0, -r)];
+        for w in tips.windows(2) {
+            let ((x0, y0), (x3, y3)) = (w[0], w[1]);
+            // control points hug the tip tangents, pinching the waist toward the center
+            let (c1, c2) = if x0 == 0.0 {
+                ((x0 + 0.08 * r * x3.signum(), y0 * 0.5), (x3 * 0.5, y3 + 0.08 * r * y0.signum()))
+            } else {
+                ((x0 * 0.5, y0 + 0.08 * r * y3.signum()), (x3 + 0.08 * r * x0.signum(), y3 * 0.5))
+            };
+            GdipAddPathBezier(
+                p, cx + x0, cy + y0, cx + c1.0, cy + c1.1, cx + c2.0, cy + c2.1, cx + x3, cy + y3,
+            );
+        }
+        GdipClosePathFigure(p);
+        let gr = r * 0.6; // gradient fits inside the star so the glow lands on its arms
+        let rect = RectF { X: cx - gr, Y: cy - gr, Width: 2.0 * gr, Height: 2.0 * gr };
+        let mut lg: *mut GpLineGradient = null_mut();
+        GdipCreateLineBrushFromRect(
+            &rect,
+            argb4(a, 210, 150, 235),
+            argb4(a, 140, 205, 250),
+            LinearGradientModeBackwardDiagonal,
+            WrapModeTileFlipXY,
+            &mut lg,
+        );
+        // blue core, a soft glow toward the top-right (pink-violet) and bottom-left (light cyan) tips
+        let cols = [
+            argb4(a, 210, 150, 235),
+            argb4(a, 110, 155, 250),
+            argb4(a, 110, 155, 250),
+            argb4(a, 140, 205, 250),
+        ];
+        let pos = [0.0f32, 0.45, 0.55, 1.0];
+        GdipSetLinePresetBlend(lg, cols.as_ptr(), pos.as_ptr(), 4);
+        GdipFillPath(g, lg as *mut GpBrush, p);
+        GdipDeleteBrush(lg as *mut GpBrush);
+        GdipDeletePath(p);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_card(
     g: *mut GpGraphics,
@@ -990,7 +1071,6 @@ unsafe fn draw_card(
 ) {
     let h = sc.height;
     let r_right = rx + rw;
-    let r_bottom = ry + rh;
 
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     {
@@ -1007,22 +1087,9 @@ unsafe fn draw_card(
 
     let max_age = if card == 0 { 20.0 * 60.0 } else { 40.0 * 60.0 };
     let stale = q.is_none_or(|qq| qq.age() > max_age);
-    let tints = [BODY, Rgb::new(120, 150, 255)];
-    {
-        let gf = res.f_glyph11;
-        let gb = solid_brush(argb(255, tints[card]));
-        let glyph = if card == 0 { "✻" } else { "✦" };
-        draw_str(
-            g,
-            glyph,
-            gf,
-            gb,
-            (rx + 13.0).round(),
-            ((h as f32) / 2.0).round(),
-            res.fmt_cen,
-        );
-        GdipDeleteBrush(gb as *mut GpBrush);
-    }
+    // refreshing: the logo hops 0..2 px
+    let hop = if busy { -((2.0 * (sc.t * 6.0).sin().abs()).round() as f32) } else { 0.0 };
+    draw_logo(g, card, rx + 13.0, ((h as f32) / 2.0).round() + hop, stale, bg.mix(14));
 
     let dim = solid_brush(argb4(255, 150, 150, 150));
     let fg = solid_brush(argb4(255, 236, 236, 236));
@@ -1039,6 +1106,8 @@ unsafe fn draw_card(
 
         let used = match q {
             None => -1,
+            // the window has reset since the reading: it is full again until the next read confirms it
+            Some(qq) if qq.row_reset(i) => 0,
             Some(qq) => {
                 if i == 0 { qq.su } else { qq.wu }
             }
@@ -1054,7 +1123,16 @@ unsafe fn draw_card(
         GdipFillPath(g, track as *mut GpBrush, bp);
 
         let left = 100 - used;
-        if used >= 0 && left > 0 {
+        // displayed fill (%), tweened from the old value over 0.6 s (ease-out) after a change
+        let mut left_f = left as f32;
+        if let Some(db) = drop_b {
+            let p = (((sc.t - db.at) / 0.6) as f32).clamp(0.0, 1.0);
+            if used >= 0 && p < 1.0 {
+                let old = (left + db.amount).clamp(0, 100) as f32;
+                left_f = old + (left as f32 - old) * (1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p));
+            }
+        }
+        if used >= 0 && left_f > 0.0 {
             let c = if stale {
                 Rgb::new(128, 128, 128)
             } else if used < 60 {
@@ -1084,14 +1162,9 @@ unsafe fn draw_card(
                 WrapModeTile,
                 &mut lg,
             );
-            GdipFillRectangle(
-                g,
-                lg as *mut GpBrush,
-                bx,
-                by,
-                bw * (left.min(100) as f32) / 100.0,
-                bh,
-            );
+            // at least a bar-height dot while anything is left (0 < left < 100)
+            let fill_w = if left_f >= 100.0 { bw } else { (bw * left_f / 100.0).max(bh) };
+            GdipFillRectangle(g, lg as *mut GpBrush, bx, by, fill_w, bh);
             GdipDeleteBrush(lg as *mut GpBrush);
 
             if left >= 100 && !stale {
@@ -1134,11 +1207,40 @@ unsafe fn draw_card(
 
             GdipRestoreGraphics(g, clip_st);
         }
+
+        if busy {
+            // indeterminate shimmer: 14 px soft highlight sweeping the whole track (0.9 s, row 2 trails by 0.15 s)
+            let p = (((sc.t - (i as f64) * 0.15) / 0.9).rem_euclid(1.0)) as f32;
+            let sx = bx - 14.0 + p * (bw + 14.0);
+            let mut clip_st = 0u32;
+            GdipSaveGraphics(g, &mut clip_st);
+            GdipSetClipPath(g, bp, CombineModeIntersect);
+            let sh_rect = RectF { X: sx, Y: by, Width: 14.0, Height: bh };
+            let mut sb: *mut GpLineGradient = null_mut();
+            GdipCreateLineBrushFromRect(
+                &sh_rect,
+                argb4(0, 255, 255, 255),
+                argb4(0, 255, 255, 255),
+                LinearGradientModeHorizontal,
+                WrapModeTile,
+                &mut sb,
+            );
+            let cols = [
+                argb4(0, 255, 255, 255),
+                argb4(110, 255, 255, 255),
+                argb4(0, 255, 255, 255),
+            ];
+            let pos = [0.0f32, 0.5, 1.0];
+            GdipSetLinePresetBlend(sb, cols.as_ptr(), pos.as_ptr(), 3);
+            GdipFillRectangle(g, sb as *mut GpBrush, sh_rect.X, sh_rect.Y, sh_rect.Width, sh_rect.Height);
+            GdipDeleteBrush(sb as *mut GpBrush);
+            GdipRestoreGraphics(g, clip_st);
+        }
         GdipDeletePath(bp);
 
         let cd = match q {
             None => String::new(),
-            Some(qq) => quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }),
+            Some(qq) => quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }, qq.at),
         };
         if !cd.is_empty() && drop_b.is_none_or(|db| sc.t - db.at >= 3.5) {
             draw_str(g, &cd, res.f_cd, dim, b_right + 6.0, y, res.fmt_mid);
@@ -1159,9 +1261,12 @@ unsafe fn draw_card(
         } else {
             Rgb::new(245, 120, 100)
         };
+        // percent text: delta color fading back to its normal color over the badge's 3.5 s
         let mut drop_brush: *mut GpSolidFill = null_mut();
-        let pb = if drop_b.is_some() {
-            drop_brush = solid_brush(argb(255, dc));
+        let pb = if let Some(db) = drop_b {
+            let base = if stale { Rgb::new(150, 150, 150) } else { Rgb::new(236, 236, 236) };
+            let f = (((sc.t - db.at) / 3.5) as f32).clamp(0.0, 1.0);
+            drop_brush = solid_brush(argb(255, lerp_rgb(dc, base, f)));
             drop_brush
         } else if stale {
             dim
@@ -1198,20 +1303,13 @@ unsafe fn draw_card(
         }
     }
 
-    if busy {
-        let mut rp: *mut GpPen = null_mut();
-        GdipCreatePen1(argb(180, tints[card]), 1.5, UnitWorld, &mut rp);
-        GdipDrawArc(g, rp, rx + 22.0, r_bottom - 6.0, 4.0, 4.0, ((sc.t * 360.0) % 360.0) as f32, 270.0);
-        GdipDeletePen(rp);
-    }
-
     GdipDeleteBrush(dim as *mut GpBrush);
     GdipDeleteBrush(fg as *mut GpBrush);
     GdipDeleteBrush(track as *mut GpBrush);
     GdipSetSmoothingMode(g, SmoothingModeNone);
 }
 
-pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
+pub fn render_shots(exe_dir: &Path, out_path: &str, busy: bool) -> i32 {
     let _gdip = GdipGuard::start();
     let res = DrawRes::new();
     let names = [
@@ -1283,7 +1381,7 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
                 sc.drop_badge(0, 0, 2);
                 sc.drop_badge(1, 1, 3);
             }
-            if n == "book" {
+            if n == "book" || busy {
                 sc.show_extra(20.0);
             }
             let steps = match n {
@@ -1291,10 +1389,18 @@ pub fn render_shots(exe_dir: &Path, out_path: &str) -> i32 {
                 "bubbles" => 45,
                 "done" | "yawn" => 12,
                 "star" => 10,
+                // drop badges settle (tween done) before the shot
+                "tea" => 16,
                 _ => 8,
             };
             for _ in 0..steps {
                 sc.step(0.04);
+            }
+            if busy {
+                // both cards refreshing; t where the logo hop and the shimmer sweep are mid-way
+                sc.refreshing = true;
+                sc.extra_refreshing = true;
+                sc.t = 1.309;
             }
 
             let mut container = 0u32;
