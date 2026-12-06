@@ -71,8 +71,9 @@ Mutex `PerchTaskbarClaude`. A second normal start exits within 2 s with code 0 a
 
 - B1 Placement: window rect = (TrayNotifyWnd.left − 920 − 8, taskbar.top, 920, taskbar.height). Primary monitor, bottom taskbar.
 - B2 Styles: WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_LAYERED; no taskbar button; never takes focus.
-- B3 See-through and click-through: `WindowFromPoint` on an empty spot of Perch's rect (left third, top row) returns the taskbar
-  (or its child), not Perch. On the Claude card (x = right − 100, mid height) it returns Perch.
+- B3 See-through and click-through: while the cursor is away from the mascot and the cards, Perch has WS_EX_TRANSPARENT,
+  so `WindowFromPoint` anywhere in its rect returns the taskbar (or its child), never Perch (color-key hit testing alone let the
+  empty part swallow taskbar clicks). While the cursor is over the mascot or the cards, the style is off and those spots hit Perch.
 - B4 Stays above the taskbar: after the test raises `Shell_TrayWnd` to HWND_TOPMOST, Perch is above it again within 250 ms
   (C# reacts to EVENT_OBJECT_REORDER; it also re-asserts every 500 ms).
 - B5 Picks up state files: a `state\parity-test.txt` with `tool|Edit|now` makes Perch busy within 1 s

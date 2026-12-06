@@ -47,13 +47,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, GW_HWNDPREV,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV,
     HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_COLORKEY, MA_NOACTIVATE,
     MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::draw::{draw_scene, DrawRes, GdipGuard};
@@ -637,6 +637,8 @@ struct AppState {
     win_y: i32,
     win_h: i32,
     visible: bool,
+    bg_tick: u32,
+    bg_pending: Option<Rgb>,
     anim_interval: u32,
     clock: Instant,
     last_tick: f64,
@@ -644,6 +646,7 @@ struct AppState {
     refreshing: bool,
     extra_refreshing: bool,
     was_over_cards: bool,
+    solid: bool,
     was_calm: bool,
     last_quota: Option<Instant>,
     last_extra: Option<Instant>,
@@ -706,6 +709,8 @@ impl AppState {
             win_y: 0,
             win_h: 40,
             visible: true,
+            bg_tick: 0,
+            bg_pending: None,
             anim_interval: 0,
             clock: Instant::now(),
             last_tick: 0.0,
@@ -713,6 +718,7 @@ impl AppState {
             refreshing: false,
             extra_refreshing: false,
             was_over_cards: false,
+            solid: true,
             was_calm: false,
             last_quota: None,
             last_extra: None,
@@ -775,11 +781,32 @@ impl AppState {
         }
     }
 
+    /// The taskbar color (= color key) can change: a wrong sample, a theme switch. Re-check it every 5 s while
+    /// visible; take a new color only when two checks in a row agree, so a passing popup cannot fool it.
+    fn recheck_bg(&mut self) {
+        self.bg_tick = self.bg_tick.wrapping_add(1);
+        if self.bg_tick % 10 != 0 {
+            return;
+        }
+        let Some(r) = spot() else { return };
+        let Some(c) = sample_pixel(r.x - 4, r.y + r.h / 2) else { return };
+        if c != self.bg && self.bg_pending == Some(c) {
+            self.bg = c;
+            unsafe {
+                SetLayeredWindowAttributes(self.hwnd, colorref(self.bg), 0, LWA_COLORKEY);
+            }
+        }
+        self.bg_pending = Some(c);
+    }
+
     fn place(&mut self, force: bool) {
         let Some(r) = spot() else { return };
         if force || r.h != self.win_h || r.x != self.win_x || r.y != self.win_y {
-            if let Some(c) = sample_pixel(r.x - 4, r.y + r.h / 2) {
-                self.bg = c;
+            // The color key is the taskbar color; never sample it while a full-screen app covers the taskbar.
+            if !fullscreen_app() {
+                if let Some(c) = sample_pixel(r.x - 4, r.y + r.h / 2) {
+                    self.bg = c;
+                }
             }
             unsafe {
                 SetLayeredWindowAttributes(self.hwnd, colorref(self.bg), 0, LWA_COLORKEY);
@@ -831,6 +858,18 @@ impl AppState {
             self.sc.show_extra(1.2);
         }
         self.was_over_cards = over_cards;
+
+        // Clicks go through everything except the mascot and the cards. Windows' color-key hit testing is not
+        // reliable (the empty part could still swallow clicks meant for the taskbar), so switch WS_EX_TRANSPARENT.
+        let solid = over_cards || self.sc.hover;
+        if solid != self.solid {
+            self.solid = solid;
+            unsafe {
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                let tr = WS_EX_TRANSPARENT as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, if solid { ex & !tr } else { ex | tr });
+            }
+        }
 
         self.sc.step(dt);
         let calm = self.sc.calm();
@@ -887,6 +926,7 @@ impl AppState {
                 self.set_anim_timer(if self.sc.calm() { 110 } else { 40 });
             }
             self.place(false);
+            self.recheck_bg();
             unsafe {
                 SetWindowPos(
                     self.hwnd,

@@ -243,9 +243,34 @@ pub fn keep_good(dir: &Path, fresh: &str) -> String {
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
     if !ok {
+        let err = n_obj.get("agy").and_then(|b| b.get("error")).cloned();
+        n_obj.insert("last_error".to_string(), err.unwrap_or(Value::Null));
         if let Some(old_blk) = o_obj.get("agy") {
             n_obj.insert("agy".to_string(), old_blk.clone());
+            // Reset times are stored as clock text anchored at "updated"; a new stamp on old data
+            // would turn a reset that already passed into one tomorrow.
+            if let Some(old_at) = o_obj.get("updated") {
+                n_obj.insert("updated".to_string(), old_at.clone());
+            }
         }
     }
     n_val.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_read_keeps_old_stamp() {
+        let dir = std::env::temp_dir().join(format!("perch-kg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("extras.json"), r#"{"updated":100.0,"agy":{"ok":true,"groups":[1]}}"#).unwrap();
+        let bad: Value = serde_json::from_str(&keep_good(&dir, r#"{"updated":900.0,"agy":{"ok":false,"groups":[]}}"#)).unwrap();
+        assert_eq!(bad["updated"], 100.0);
+        assert_eq!(bad["agy"]["groups"][0], 1);
+        let good: Value = serde_json::from_str(&keep_good(&dir, r#"{"updated":900.0,"agy":{"ok":true,"groups":[2]}}"#)).unwrap();
+        assert_eq!(good["updated"], 900.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

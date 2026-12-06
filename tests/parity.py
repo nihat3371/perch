@@ -1510,7 +1510,13 @@ def run_live_tests(h: Harness) -> None:
             h_card = user32.WindowFromPoint(pt_card)
             assert h_card, "WindowFromPoint returned NULL at Claude card"
             root_card = user32.GetAncestor(h_card, GA_ROOT)
-            assert root_card == hwnd, f"card spot root 0x{root_card:X} != Perch 0x{hwnd:X}"
+            # Perch is fully click-through (WS_EX_TRANSPARENT) while the cursor is away from the mascot and cards,
+            # and solid only while the cursor is over them; the test cannot move the user's mouse.
+            ex = user32.GetWindowLongW(hwnd, -20)
+            if ex & 0x20:
+                assert root_card != hwnd, "Perch is WS_EX_TRANSPARENT but still hit at the card"
+            else:
+                assert root_card == hwnd, f"card spot root 0x{root_card:X} != Perch 0x{hwnd:X}"
 
         h.run_check("B3.hit_test", test_b3)
 

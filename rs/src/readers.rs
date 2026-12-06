@@ -594,15 +594,27 @@ pub fn read_agy_block(timeout_secs: f64) -> Value {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    for ch in "/usage".chars() {
-        let mut b = [0u8; 4];
-        pty.write(ch.encode_utf8(&mut b));
-        thread::sleep(Duration::from_millis(50));
-    }
-    pty.write("\r");
+    let send_usage = |pty: &Pty| {
+        for ch in "/usage".chars() {
+            let mut b = [0u8; 4];
+            pty.write(ch.encode_utf8(&mut b));
+            thread::sleep(Duration::from_millis(50));
+        }
+        pty.write("\r");
+    };
+    send_usage(&pty);
+    let sent = Instant::now();
+    let mut retried = false;
 
     let mut groups = parse_agy(&strip_agy_ansi(&pty.text()), now_unix_f64());
     while sw.elapsed().as_secs_f64() < timeout_secs {
+        // A notice or dialog at startup can swallow the first "/usage": close it and type again once.
+        if !retried && groups.is_empty() && sent.elapsed().as_secs_f64() > 8.0 {
+            retried = true;
+            pty.write("\x1b");
+            thread::sleep(Duration::from_millis(300));
+            send_usage(&pty);
+        }
         let screen = strip_agy_ansi(&pty.text());
         groups = parse_agy(&screen, now_unix_f64());
         // The footer is drawn after every group, so the screen is complete (a full pool shows no "Refreshes in").
@@ -611,9 +623,12 @@ pub fn read_agy_block(timeout_secs: f64) -> Value {
         }
         thread::sleep(Duration::from_millis(250));
     }
+    let dbg_raw = pty.text();
     pty.kill();
 
     if groups.is_empty() {
+        let _ = fs::write(std::env::temp_dir().join("perch-agy-debug.txt"), format!("{:.1}s
+{}", sw.elapsed().as_secs_f64(), dbg_raw));
         json!({ "ok": false, "groups": [], "error": "timeout" })
     } else {
         json!({ "ok": true, "groups": groups, "error": null })
