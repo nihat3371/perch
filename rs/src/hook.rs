@@ -224,7 +224,7 @@ pub fn run(dir: &Path) -> i32 {
         if fs::create_dir_all(&state_dir).is_ok() {
             let hwnd = match console_hwnd() { 0 => find_session_hwnd(), h => h };
             let content = format!("{}|{}|{}|{}", state_name, det, now_unix_secs(), hwnd);
-            let _ = fs::write(&file_path, content.as_bytes());
+            crate::status::atomic_write(&file_path, content.as_bytes());
         }
     }
     0

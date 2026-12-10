@@ -313,36 +313,51 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
         return None;
     };
 
-    let mut stuck = 0u8;
+    // Login, setup and trust screens take Enter (and Esc) as a choice: browser sign-in, a style,
+    // trusting the folder. Keys go in only once the prompt is up; on those screens nothing is typed.
+    let mut ready = false;
     while sw.elapsed().as_secs_f64() < 25.0 {
         thread::sleep(Duration::from_millis(250));
         let j = strip_claude_ansi(&pty.text());
-        let r = stuck_reason(&j);
-        if r != 0 {
-            stuck = r;
+        let stuck = stuck_reason(&j);
+        if stuck != 0 {
+            pty.kill();
+            CLAUDE_STUCK.store(stuck, Ordering::Relaxed);
+            return None;
         }
         let tail: String = {
             let chars: Vec<char> = j.chars().collect();
             if chars.len() > 400 {
                 chars[chars.len() - 400..].iter().collect()
             } else {
-                j
+                j.clone()
             }
         };
+        let mut seen = false;
         if tail.contains("Esc to") {
+            seen = j.contains("shift+tab");
             pty.write("\x1b");
             pty.clear();
             thread::sleep(Duration::from_millis(1000));
         }
         let after = strip_claude_ansi(&pty.text());
-        let r = stuck_reason(&after);
-        if r != 0 {
-            stuck = r;
+        let stuck = stuck_reason(&after);
+        if stuck != 0 {
+            pty.kill();
+            CLAUDE_STUCK.store(stuck, Ordering::Relaxed);
+            return None;
         }
-        if after.contains("shift+tab") {
+        if seen || after.contains("shift+tab") {
+            ready = true;
             break;
         }
     }
+    if !ready {
+        pty.kill();
+        CLAUDE_STUCK.store(0, Ordering::Relaxed);
+        return None;
+    }
+    let mut stuck = 0u8;
     thread::sleep(Duration::from_millis(1000));
     for ch in "/usage".chars() {
         let mut b = [0u8; 4];
@@ -597,39 +612,45 @@ fn read_agy_once(exe: &Path, timeout_secs: f64, hidden: bool) -> Value {
         Err(e) => return json!({ "ok": false, "groups": [], "error": e }),
     };
 
+    // Keys go in only at the real prompt. On the login menu an Enter picks "Google OAuth"
+    // and opens a sign-in page in the user's browser, so a signed-out agy is left alone.
+    // agy draws the login menu for a moment at every start, before it loads the saved token,
+    // so only a menu still up after 4 s without the prompt means signed out.
+    let mut ready = false;
+    let mut login_since: Option<Instant> = None;
     while sw.elapsed().as_secs_f64() < 12.0 {
         let joined = strip_agy_ansi(&pty.text());
-        if joined.contains("shortcuts") || joined.contains('>') || joined.contains("panic:") {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    let send_usage = |pty: &Pty| {
-        for ch in "/usage".chars() {
-            let mut b = [0u8; 4];
-            pty.write(ch.encode_utf8(&mut b));
-            thread::sleep(Duration::from_millis(50));
-        }
-        pty.write("\r");
-    };
-    send_usage(&pty);
-    let sent = Instant::now();
-    let mut retried = false;
-
-    let mut groups = parse_agy(&strip_agy_ansi(&pty.text()), now_unix_f64());
-    while sw.elapsed().as_secs_f64() < timeout_secs {
-        // A notice or dialog at startup can swallow the first "/usage": close it and type again once.
-        if !retried && groups.is_empty() && sent.elapsed().as_secs_f64() > 8.0 {
-            retried = true;
-            pty.write("\x1b");
-            thread::sleep(Duration::from_millis(300));
-            send_usage(&pty);
-        }
-        let screen = strip_agy_ansi(&pty.text());
-        if screen.contains("Failed to load user32") {
+        if joined.contains("Failed to load user32") {
             pty.kill();
             return json!({ "ok": false, "groups": [], "error": "user32" });
         }
+        if joined.contains("for shortcuts") {
+            ready = true;
+            break;
+        }
+        if agy_signed_out(&joined) {
+            let t = *login_since.get_or_insert_with(Instant::now);
+            if t.elapsed().as_secs_f64() > 4.0 {
+                pty.kill();
+                return json!({ "ok": false, "groups": [], "error": "login" });
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !ready {
+        pty.kill();
+        return json!({ "ok": false, "groups": [], "error": "timeout" });
+    }
+    for ch in "/usage".chars() {
+        let mut b = [0u8; 4];
+        pty.write(ch.encode_utf8(&mut b));
+        thread::sleep(Duration::from_millis(50));
+    }
+    pty.write("\r");
+
+    let mut groups = parse_agy(&strip_agy_ansi(&pty.text()), now_unix_f64());
+    while sw.elapsed().as_secs_f64() < timeout_secs {
+        let screen = strip_agy_ansi(&pty.text());
         groups = parse_agy(&screen, now_unix_f64());
         // The footer is drawn after every group, so the screen is complete (a full pool shows no "Refreshes in").
         if has_agy_resets(&groups) || (groups.len() >= 2 && screen.contains("Within each group")) {
@@ -647,6 +668,10 @@ fn read_agy_once(exe: &Path, timeout_secs: f64, hidden: bool) -> Value {
     } else {
         json!({ "ok": true, "groups": groups, "error": null })
     }
+}
+
+fn agy_signed_out(screen: &str) -> bool {
+    screen.contains("not signed in") || screen.contains("Select login method")
 }
 
 pub fn read_extras_json() -> String {

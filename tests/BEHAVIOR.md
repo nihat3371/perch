@@ -39,21 +39,23 @@ Claude Code statusLine command. stdin JSON; uses `rate_limits.five_hour` and `ra
 ### A4 `--probe claude <out.json>` (auto, fake claude over a real ConPTY)
 Starts `claude.exe` in a pseudo console 140×50 with env `PERCH_PROBE=1`, `CLAUDE_CODE_CHILD_SESSION=1`, cwd = parent of `<dir>`
 (or `PERCH_CWD`). Up to 25 s: if the last 400 chars of the ANSI-stripped screen contain "Esc to", send ESC, clear, wait 1 s;
-stop waiting once the screen contains "shift+tab". Then type `/usage` one char per 50 ms, wait 0.6 s, send CR.
+stop waiting once the screen contains "shift+tab" (never seen in 25 s → kill, type nothing, out `{}`). Then type `/usage` one char per 50 ms, wait 0.6 s, send CR.
 Until 40 s total, every 0.5 s parse the LAST occurrence of "Current session" and of "Current week (all models)":
 within 400 chars after each, `(\d+)% used` and optional `Resets (…) (` → reset text converted:
 `"Dec 8, 1am"` → `"8 Dec 01:00"`, `"3:30pm"` → `"15:30"`, `"12am"` → `"00:00"`, anything else is kept as is (trimmed).
 - Success → out file = `{"session": {"used": S, "reset": "…"}, "week": {"used": W, "reset": "…"}, "at": NOW}` (no `src`), exit 0.
 - No screen match in 40 s, or claude.exe missing → out file `{}`, exit 1. The child is always killed; no window appears.
+- A login, setup or trust screen while waiting → kill at once, before any Esc, type nothing (Enter there would open a browser sign-in or answer for the user), out `{}`, exit 1.
 
 ### A5 `--probe agy <out.json>` (auto, fake agy over a real ConPTY)
-Starts `agy.exe` 160×50, cwd = user profile. Waits up to 12 s for "shortcuts" or ">" on screen, types `/usage` (50 ms per char) + CR,
+Starts `agy.exe` 160×50, cwd = user profile, on a hidden desktop (once more on the normal desktop if agy cannot load user32 there). Waits up to 12 s for "for shortcuts" on screen (none → `error:"timeout"`), types `/usage` (50 ms per char) + CR,
 then up to 25 s parses: section headers are lines ending in `…MODELS` (uppercase); in each section
 `Weekly Limit Remaining` and `Five Hour Limit Remaining` blocks give `percent` (`\d+(\.\d+)?%`) and
 `Refreshes in 3d 4h 5m` → `resets_at = now + seconds` (null when absent). Stops early once the first two groups both have a five-hour reset OR the footer "Within each group" is on screen
 (a full pool shows no "Refreshes in").
 - Output `{"updated": now, "agy": {"ok": true, "groups": [{"group","weekly":{percent,resets_at},"five_hour":{…}}…], "error": null}}`, exit 0.
 - agy missing → `ok:false, error:"agy_missing"`; nothing parsed → `ok:false, error:"timeout"`; exit 1.
+- agy flashes its login menu at every start before loading the saved token: that is ignored. A login menu ("not signed in" / "Select login method") still up after 4 s without the prompt → kill, type nothing, `ok:false, error:"login"`, exit 1. Perch then says "Antigravity is signed out" once.
 
 ### A6 `--lang tr|en` (auto, restores the user's value afterwards)
 Writes HKCU\Software\Perch `Lang` = "tr" or "en" and exits. Default (no value) is English.

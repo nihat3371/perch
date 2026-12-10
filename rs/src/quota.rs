@@ -164,7 +164,8 @@ pub fn reset_at(reset: &str, from_unix: i64) -> Option<i64> {
             wDayOfWeek: 0,
         };
         let mut t = local_st_to_unix(&st)?;
-        if t < from_unix {
+        // Reset texts are cut to the minute; one up to 5 min before the reading already passed, it is not tomorrow's.
+        if t < from_unix - 300 {
             st = add_local_day(&st)?;
             t = local_st_to_unix(&st)?;
         }
@@ -184,6 +185,10 @@ pub fn reset_at(reset: &str, from_unix: i64) -> Option<i64> {
         let mut t = local_st_to_unix(&st)?;
         if t < from_unix - 86_400 {
             st.wYear += 1;
+            t = local_st_to_unix(&st)?;
+        } else if t > from_unix + 200 * 86_400 {
+            // "31 Dec 23:00" read on 1 Jan is last year's
+            st.wYear -= 1;
             t = local_st_to_unix(&st)?;
         }
         return Some(t);
@@ -260,6 +265,15 @@ pub fn keep_good(dir: &Path, fresh: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_just_before_reading_is_not_tomorrow() {
+        let at = crate::time_util::now_unix_secs();
+        let just = crate::time_util::format_local_reset(at - 120, false);
+        assert!(reset_at(&just, at).unwrap() <= at, "{just} read as tomorrow");
+        let hour = crate::time_util::format_local_reset(at - 3600, false);
+        assert!(reset_at(&hour, at).unwrap() > at, "{hour} should be tomorrow");
+    }
 
     #[test]
     fn failed_read_keeps_old_stamp() {

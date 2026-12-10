@@ -14,7 +14,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, GetDC, GetPixel, InvalidateRect, ReleaseDC, SelectObject, HBITMAP, HDC, SRCCOPY,
+    EndPaint, GetDC, GetMonitorInfoW, GetPixel, InvalidateRect, MonitorFromWindow, ReleaseDC,
+    SelectObject, HBITMAP, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateFromHDC, GdipDeleteGraphics, GpGraphics,
@@ -49,7 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV,
     HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_COLORKEY, MA_NOACTIVATE,
-    MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_STRING, MF_UNCHECKED, MSG, SM_CYSCREEN, IsZoomed, GWL_STYLE, WS_CAPTION,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
@@ -61,6 +62,7 @@ use crate::hook::strip_bom_utf8;
 use crate::lang::{self, to_wide};
 use crate::quota::{self, Quota};
 use crate::readers;
+use crate::status;
 use crate::scene::{Rgb, Scene};
 use crate::time_util::now_unix_secs;
 
@@ -574,9 +576,18 @@ fn fullscreen_app() -> bool {
         if GetWindowRect(fg, &mut r) == 0 {
             return false;
         }
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        r.left <= 0 && r.top <= 0 && r.right >= sw && r.bottom >= sh
+        // A maximized window with a title bar is ordinary work, even when an auto-hide taskbar lets it fill the screen
+        if IsZoomed(fg) != 0 && (GetWindowLongPtrW(fg, GWL_STYLE) as u32 & WS_CAPTION) == WS_CAPTION {
+            return false;
+        }
+        // Compare with the window's own monitor, so a game on a second screen counts too
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
 
@@ -662,6 +673,10 @@ struct AppState {
     focus_setting: FocusSetting,
     deep_work: DeepWorkState,
     claude_stuck: u8,
+    // `at` of the reading a read was last started from: a failed read must not retry every 2 min
+    reset_tried: Option<i64>,
+    extra_reset_tried: Option<i64>,
+    agy_out: bool,
 }
 
 impl AppState {
@@ -734,6 +749,9 @@ impl AppState {
             focus_setting,
             deep_work,
             claude_stuck: 0,
+            reset_tried: None,
+            extra_reset_tried: None,
+            agy_out: false,
         }
     }
 
@@ -986,7 +1004,7 @@ impl AppState {
                 Some(q) => {
                     (claude_after && age > 5.0 && fresh > 300.0)
                         || (self.sc.state == "done" && age > 1.5 && fresh > 90.0)
-                        || (q.reset_since() && age > 2.0)
+                        || (q.reset_since() && age > 2.0 && self.reset_tried != Some(q.at))
                         || (age > 60.0 && fresh > 3600.0)
                 }
             };
@@ -1002,7 +1020,11 @@ impl AppState {
             (Some(_), None) => true,
             _ => false,
         };
-        let extra_reset = self.sc.extra.as_ref().is_some_and(|q| q.reset_since());
+        let extra_reset = self
+            .sc
+            .extra
+            .as_ref()
+            .is_some_and(|q| q.reset_since() && self.extra_reset_tried != Some(q.at));
         if (other_after && eage > 3.0) || (extra_reset && eage > 2.0) || eage > 60.0 {
             self.refresh_extras();
         }
@@ -1160,12 +1182,13 @@ impl AppState {
         self.refreshing = true;
         self.sc.refreshing = true;
         self.last_quota = Some(Instant::now());
+        self.reset_tried = self.sc.q.as_ref().map(|q| q.at);
         let dir = self.dir.clone();
         let hwnd_raw = self.hwnd as isize;
         thread::spawn(move || {
             if let Some(json) = readers::read_claude(&dir) {
                 let _g = FILE_LOCK.lock();
-                let _ = fs::write(dir.join("usage.json"), json.as_bytes());
+                status::atomic_write(&dir.join("usage.json"), json.as_bytes());
             }
             unsafe {
                 PostMessageW(hwnd_raw as HWND, WM_APP_QUOTA_DONE, 0, 0);
@@ -1180,6 +1203,7 @@ impl AppState {
         self.extra_refreshing = true;
         self.sc.extra_refreshing = true;
         self.last_extra = Some(Instant::now());
+        self.extra_reset_tried = self.sc.extra.as_ref().map(|q| q.at);
         let dir = self.dir.clone();
         let hwnd_raw = self.hwnd as isize;
         thread::spawn(move || {
@@ -1187,7 +1211,7 @@ impl AppState {
             if o.trim_start().starts_with('{') {
                 let _g = FILE_LOCK.lock();
                 let merged = quota::keep_good(&dir, &o);
-                let _ = fs::write(dir.join("extras.json"), merged.as_bytes());
+                status::atomic_write(&dir.join("extras.json"), merged.as_bytes());
             }
             unsafe {
                 PostMessageW(hwnd_raw as HWND, WM_APP_EXTRAS_DONE, 0, 0);
@@ -1268,6 +1292,18 @@ impl AppState {
         }
         self.extra_refreshing = false;
         self.sc.extra_refreshing = false;
+        let out = fs::read_to_string(self.dir.join("extras.json"))
+            .is_ok_and(|t| t.contains("\"last_error\":\"login\""));
+        if out && !self.agy_out {
+            self.sc.say_text(
+                lang::t(
+                    "Antigravity is signed out, run agy once",
+                    "Antigravity'de oturum kapalı, agy'yi bir kez aç",
+                ),
+                6.0,
+            );
+        }
+        self.agy_out = out;
         self.update_tip();
     }
 
@@ -1510,12 +1546,16 @@ impl AppState {
                 IDM_AUTOSTART => auto_start_set(!auto),
                 IDM_LANG_EN => {
                     lang::save(false);
-                    self.sc.extra = Quota::load_extras(&self.dir);
+                    if let Some(x) = Quota::load_extras(&self.dir) {
+                        self.sc.extra = Some(x);
+                    }
                     self.update_tip();
                 }
                 IDM_LANG_TR => {
                     lang::save(true);
-                    self.sc.extra = Quota::load_extras(&self.dir);
+                    if let Some(x) = Quota::load_extras(&self.dir) {
+                        self.sc.extra = Some(x);
+                    }
                     self.update_tip();
                 }
                 IDM_QUIT => {

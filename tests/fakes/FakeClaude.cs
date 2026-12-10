@@ -181,6 +181,20 @@ static class FakeClaude
 
         RecordSeen(dir, hOut);
 
+        if (mode == "login")
+        {
+            // Signed-out screen: Enter here would open a browser sign-in
+            WriteOut("Select login method:\r\n\r\n > 1. Claude account with subscription\r\n   2. Anthropic Console account\r\n");
+            var keys = new StringBuilder();
+            while (true)
+            {
+                int k = ReadRawByte(hIn);
+                if (k < 0) return;
+                keys.Append((char)k);
+                File.WriteAllText(Path.Combine(dir, "keys.txt"), keys.ToString(), Utf8NoBom);
+            }
+        }
+
         // 1) Startup banner containing "Esc to interrupt", wait for ESC (0x1b)
         WriteOut("\x1b[36mClaude Code (Fake)\x1b[0m\r\nInitializing... (Esc to interrupt)\r\n");
 

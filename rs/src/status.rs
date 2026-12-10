@@ -75,6 +75,10 @@ fn parse_reset(obj: &serde_json::Map<String, serde_json::Value>, include_day: bo
     if v > 1e11 {
         v /= 1000.0;
     }
+    // A reset already past (stale input) would read as tomorrow once stamped with now
+    if v as i64 <= crate::time_util::now_unix_secs() {
+        return String::new();
+    }
     format_local_reset(v as i64, include_day)
 }
 

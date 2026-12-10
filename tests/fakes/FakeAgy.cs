@@ -34,6 +34,7 @@ static class FakeAgy
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetConsoleMode(IntPtr h, out uint mode);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetConsoleMode(IntPtr h, uint mode);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetConsoleScreenBufferInfo(IntPtr h, out CONSOLE_SCREEN_BUFFER_INFO info);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNumberOfConsoleInputEvents(IntPtr h, out uint n);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadFile(IntPtr h, byte[] buf, uint toRead, out uint read, IntPtr overlapped);
 
     static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
@@ -141,6 +142,31 @@ static class FakeAgy
         }
 
         RecordSeen(dir, hOut);
+
+        if (mode == "login")
+        {
+            // The real signed-out screen: Enter here would start a browser sign-in
+            WriteOut("Welcome to the Antigravity CLI. You are currently not signed in.\r\nSelect login method:\r\n> 1. Google OAuth\r\n  2. Use a Google Cloud project\r\n");
+            var keys = new StringBuilder();
+            while (true)
+            {
+                int k = ReadRawByte(hIn);
+                if (k < 0) return;
+                keys.Append((char)k);
+                File.WriteAllText(Path.Combine(dir, "keys.txt"), keys.ToString(), Utf8NoBom);
+            }
+        }
+
+        if (mode == "flash_login")
+        {
+            // The real start: the login menu shows for a moment, then the saved token loads.
+            // Any key that arrives before the prompt is recorded.
+            WriteOut("You are currently not signed in.\r\nSelect login method:\r\n> 1. Google OAuth\r\n");
+            Thread.Sleep(1500);
+            uint pending;
+            if (GetNumberOfConsoleInputEvents(hIn, out pending) && pending > 0)
+                File.WriteAllText(Path.Combine(dir, "keys.txt"), "early:" + pending, Utf8NoBom);
+        }
 
         WriteOut("\x1b[36mAntigravity (Fake)\x1b[0m\r\n> \r\n\x1b[90m? for shortcuts\x1b[0m\r\n");
 

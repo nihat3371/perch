@@ -1092,6 +1092,25 @@ def run_a4(h: Harness) -> None:
 
     h.run_check("A4.timeout", test_timeout)
 
+    def test_login() -> None:
+        root, exe, env = h.make_sandbox(subdir="app")
+        try:
+            fake_exe, _ = setup_claude(root, {"mode": "login"})
+            out_json = root / "claude_login.json"
+            t0 = time.perf_counter()
+            r = h.run_exe(exe, ["--probe", "claude", str(out_json)], env=env, timeout=60.0, capture=False)
+            dt = time.perf_counter() - t0
+            assert r.returncode == 1, f"expected exit 1 got {r.returncode}"
+            assert dt < 8.0, f"login screen took {dt:.2f}s"
+            keys = fake_exe.parent / "keys.txt"
+            assert not keys.exists(), f"keys typed into the login menu: {keys.read_text()!r}"
+            time.sleep(0.2)
+            assert not any_process_matching_path(fake_exe), "leftover FakeClaude process after login screen"
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.run_check("A4.login", test_login)
+
 
 # ---------------- Section A5: --probe agy ----------------
 
@@ -1186,6 +1205,42 @@ def run_a5(h: Harness) -> None:
             shutil.rmtree(root, ignore_errors=True)
 
     h.run_check("A5.timeout", test_timeout)
+
+    def test_login() -> None:
+        root, exe, env = h.make_sandbox()
+        try:
+            fake_exe, _ = setup_agy(root, {"mode": "login"})
+            out_json = root / "agy_login.json"
+            t0 = time.perf_counter()
+            r = h.run_exe(exe, ["--probe", "agy", str(out_json)], env=env, timeout=40.0, capture=False)
+            dt = time.perf_counter() - t0
+            assert r.returncode == 1, f"expected exit 1 got {r.returncode}"
+            assert dt < 8.0, f"signed-out agy took {dt:.2f}s"
+            got = json.loads(read_text_real(out_json))
+            assert got["agy"]["ok"] is False and got["agy"]["error"] == "login", f"got {got}"
+            keys = fake_exe.parent / "keys.txt"
+            assert not keys.exists(), f"keys typed into the login menu: {keys.read_text()!r}"
+            time.sleep(0.2)
+            assert not any_process_matching_path(fake_exe), "leftover FakeAgy process after login screen"
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.run_check("A5.login", test_login)
+
+    def test_flash_login() -> None:
+        root, exe, env = h.make_sandbox()
+        try:
+            fake_exe, _ = setup_agy(root, {"mode": "flash_login", "screen_file": str(FIXTURES_DIR / "agy-usage.txt")})
+            out_json = root / "agy_flash.json"
+            r = h.run_exe(exe, ["--probe", "agy", str(out_json)], env=env, timeout=40.0, capture=False)
+            got = json.loads(read_text_real(out_json))
+            assert r.returncode == 0 and got["agy"]["ok"] is True, f"a passing login menu must not fail the read: {got}"
+            keys = fake_exe.parent / "keys.txt"
+            assert not keys.exists(), f"keys sent before the prompt: {keys.read_text()!r}"
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    h.run_check("A5.flash_login", test_flash_login)
 
 
 # ---------------- Section A6: --lang ----------------
