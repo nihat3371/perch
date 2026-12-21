@@ -22,8 +22,35 @@ pub struct Quota {
 }
 
 impl Quota {
+    /// When an exhausted allowance comes back: the weekly reset if the week is used up, else the 5-hour one.
+    pub fn back_at(&self) -> Option<i64> {
+        if self.wu >= 100 {
+            reset_at(&self.wr, self.at)
+        } else if self.su >= 100 {
+            reset_at(&self.sr, self.at)
+        } else {
+            None
+        }
+    }
+    // Cap accessible short-term allowance without rewriting the provider cache.
+    pub fn capped(mut self) -> Self {
+        if self.wu >= 100 {
+            self.su = 100;
+            self.sr = self.wr.clone();
+        }
+        self
+    }
     pub fn age(&self) -> f64 {
         (now_unix_secs() - self.at) as f64
+    }
+
+    pub fn age_text(&self) -> String {
+        match self.age().max(0.0) as i64 / 60 {
+            0 => lang::t("now", "şimdi").to_string(),
+            m if m < 60 => format!("{}{}", m, lang::t("m ago", " dk önce")),
+            m if m < 2880 => format!("{}{}", m / 60, lang::t("h ago", " sa önce")),
+            m => format!("{}{}", m / 1440, lang::t("d ago", " gün önce")),
+        }
     }
 
     pub fn load(dir: &Path) -> Option<Self> {
@@ -44,7 +71,7 @@ impl Quota {
             wr,
             at,
             pool: None,
-        })
+        }.capped())
     }
 
     pub fn load_extras(dir: &Path) -> Option<Quota> {
@@ -76,6 +103,33 @@ impl Quota {
     pub fn row_reset(&self, row: usize) -> bool {
         let r = if row == 0 { &self.sr } else { &self.wr };
         reset_at(r, self.at).is_some_and(|t| t <= now_unix_secs())
+    }
+
+    /// Row 0 (5h) or 1 (week): when it runs out at the average pace of this window so far. Only told when that
+    /// is well before the reset, and once enough of the window has passed for the pace to mean something.
+    pub fn runs_out(&self, row: usize) -> Option<i64> {
+        let (used, reset, len, min) = if row == 0 {
+            (self.su, &self.sr, 5 * 3600, 1800)
+        } else {
+            (self.wu, &self.wr, 7 * 86_400, 86_400)
+        };
+        let reset = reset_at(reset, self.at)?;
+        let elapsed = self.at - (reset - len);
+        if !(10..100).contains(&used) || !(min..=len).contains(&elapsed) {
+            return None;
+        }
+        let end = self.at + elapsed * (100 - used as i64) / used as i64;
+        (end + len / 10 < reset && end > now_unix_secs()).then_some(end)
+    }
+
+    /// What can be used right now (%): the smaller of the two windows.
+    pub fn left(&self) -> Option<i32> {
+        [self.su, self.wu]
+            .into_iter()
+            .enumerate()
+            .filter(|(_, u)| *u >= 0)
+            .map(|(i, u)| if self.row_reset(i) { 100 } else { 100 - u })
+            .min()
     }
 
     pub fn reset_since(&self) -> bool {
@@ -265,6 +319,43 @@ pub fn keep_good(dir: &Path, fresh: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at_pace(used: i32, elapsed_min: i64, row: usize) -> Option<i64> {
+        let now = now_unix_secs();
+        let len = if row == 0 { 300 } else { 7 * 1440 };
+        let r = format_local_reset(now + (len - elapsed_min) * 60, row == 1);
+        let q = if row == 0 {
+            Quota { su: used, wu: 5, sr: r, wr: String::new(), at: now, pool: None }
+        } else {
+            Quota { su: 5, wu: used, sr: String::new(), wr: r, at: now, pool: None }
+        };
+        q.runs_out(row).map(|t| (t - now) / 60)
+    }
+
+    #[test]
+    fn pace_warns_only_when_the_quota_ends_well_before_its_reset() {
+        // half gone in 1 h: about 1 h more, the reset is 4 h away (reset texts are cut to the minute)
+        assert!((58..=61).contains(&at_pace(50, 60, 0).unwrap()));
+        assert_eq!(at_pace(20, 60, 0), None); // lasts exactly to the reset
+        assert_eq!(at_pace(21, 60, 0), None); // a few minutes short is not worth a warning
+        assert_eq!(at_pace(30, 20, 0), None); // too early to tell
+        assert_eq!(at_pace(100, 60, 0), None);
+        assert_eq!(at_pace(-1, 60, 0), None);
+        assert!(at_pace(60, 2 * 1440, 1).is_some());
+        assert_eq!(at_pace(60, 6 * 1440, 1), None);
+    }
+
+    #[test]
+    fn left_is_the_smaller_window() {
+        let now = now_unix_secs();
+        let later = format_local_reset(now + 7200, false);
+        let gone = format_local_reset(now - 600, false);
+        let q = |su, wu, sr: &str| Quota { su, wu, sr: sr.into(), wr: String::new(), at: now - 1200, pool: None };
+        assert_eq!(q(24, 45, &later).left(), Some(55));
+        assert_eq!(q(90, 45, &gone).left(), Some(55)); // the 5-hour window is full again
+        assert_eq!(q(-1, 30, "").left(), Some(70));
+        assert_eq!(q(-1, -1, "").left(), None);
+    }
 
     #[test]
     fn reset_just_before_reading_is_not_tomorrow() {

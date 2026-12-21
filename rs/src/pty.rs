@@ -120,13 +120,8 @@ impl Pty {
             } else {
                 null_mut()
             };
-            if hidden && desk.is_null() {
-                DeleteProcThreadAttributeList(attr_list);
-                ClosePseudoConsole(h_pc);
-                CloseHandle(in_write);
-                CloseHandle(out_read);
-                return Err("CreateDesktop failed".into());
-            }
+            // Windows' desktop heap can be full (many console programs open). ConPTY shows no window,
+            // so the normal desktop does as well.
             if !desk.is_null() {
                 si.StartupInfo.lpDesktop = desk_w.as_mut_ptr();
             }

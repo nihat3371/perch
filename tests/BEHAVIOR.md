@@ -38,24 +38,24 @@ Claude Code statusLine command. stdin JSON; uses `rate_limits.five_hour` and `ra
 
 ### A4 `--probe claude <out.json>` (auto, fake claude over a real ConPTY)
 Starts `claude.exe` in a pseudo console 140×50 with env `PERCH_PROBE=1`, `CLAUDE_CODE_CHILD_SESSION=1`, cwd = parent of `<dir>`
-(or `PERCH_CWD`). Up to 25 s: if the last 400 chars of the ANSI-stripped screen contain "Esc to", send ESC, clear, wait 1 s;
-stop waiting once the screen contains "shift+tab" (never seen in 25 s → kill, type nothing, out `{}`). Then type `/usage` one char per 50 ms, wait 0.6 s, send CR.
-Until 40 s total, every 0.5 s parse the LAST occurrence of "Current session" and of "Current week (all models)":
+(or `PERCH_CWD`). Up to 45 s: if the last 400 chars of the ANSI-stripped screen contain "Esc to", send ESC, clear, wait 1 s;
+stop waiting once the screen contains "shift+tab" (never seen in 45 s → kill, type nothing, out `{}`). Then type `/usage` one char per 50 ms, wait 0.6 s, send CR.
+For up to 30 s, every 0.5 s parse the LAST occurrence of "Current session" and of "Current week (all models)":
 within 400 chars after each, `(\d+)% used` and optional `Resets (…) (` → reset text converted:
 `"Dec 8, 1am"` → `"8 Dec 01:00"`, `"3:30pm"` → `"15:30"`, `"12am"` → `"00:00"`, anything else is kept as is (trimmed).
 - Success → out file = `{"session": {"used": S, "reset": "…"}, "week": {"used": W, "reset": "…"}, "at": NOW}` (no `src`), exit 0.
-- No screen match in 40 s, or claude.exe missing → out file `{}`, exit 1. The child is always killed; no window appears.
+- No screen match in 30 s, or claude.exe missing → out file `{}`, exit 1. The child is always killed; no window appears.
 - A login, setup or trust screen while waiting → kill at once, before any Esc, type nothing (Enter there would open a browser sign-in or answer for the user), out `{}`, exit 1.
 
 ### A5 `--probe agy <out.json>` (auto, fake agy over a real ConPTY)
-Starts `agy.exe` 160×50, cwd = user profile, on a hidden desktop (once more on the normal desktop if agy cannot load user32 there). Waits up to 12 s for "for shortcuts" on screen (none → `error:"timeout"`), types `/usage` (50 ms per char) + CR,
-then up to 25 s parses: section headers are lines ending in `…MODELS` (uppercase); in each section
+Starts `agy.exe` 160×50, cwd = user profile, on a hidden desktop (once more on the normal desktop if agy cannot load user32 there). Waits up to 40 s for "for shortcuts" on screen (none → `error:"timeout"`), types `/usage` (50 ms per char) + CR,
+then for up to 30 s parses: section headers are lines ending in `…MODELS` (uppercase); in each section
 `Weekly Limit Remaining` and `Five Hour Limit Remaining` blocks give `percent` (`\d+(\.\d+)?%`) and
 `Refreshes in 3d 4h 5m` → `resets_at = now + seconds` (null when absent). Stops early once the first two groups both have a five-hour reset OR the footer "Within each group" is on screen
 (a full pool shows no "Refreshes in").
 - Output `{"updated": now, "agy": {"ok": true, "groups": [{"group","weekly":{percent,resets_at},"five_hour":{…}}…], "error": null}}`, exit 0.
 - agy missing → `ok:false, error:"agy_missing"`; nothing parsed → `ok:false, error:"timeout"`; exit 1.
-- agy flashes its login menu at every start before loading the saved token: that is ignored. A login menu ("not signed in" / "Select login method") still up after 4 s without the prompt → kill, type nothing, `ok:false, error:"login"`, exit 1. Perch then says "Antigravity is signed out" once.
+- agy flashes its login menu at every start before loading the saved token: that is ignored. A login menu ("not signed in" / "Select login method") still up after 8 s without the prompt → kill, type nothing, `ok:false, error:"login"`, exit 1. Perch then says "Antigravity is signed out" once.
 
 ### A6 `--lang tr|en` (auto, restores the user's value afterwards)
 Writes HKCU\Software\Perch `Lang` = "tr" or "en" and exits. Default (no value) is English.
@@ -94,10 +94,12 @@ Bar fill = remaining % (100 − used) × 42 px, but when 0 < left < 100 at least
 (ease-out), then is exact; `--shot` renders the `tea` row (which has drop badges) 0.64 s after the change so it shows the settled value.
 The percent text fades from the delta color (red/green) back to its normal color (fg, dim when stale) over the badge's 3.5 s.
 Logos (left of the labels, centered at card.x+13): Claude card = Perch's tiny mascot, 11×8 px of filled rects (body, two 1 px eyes, side arms, 4 legs, no AA);
-Gemini card = four-point sparkle (~11 px, anti-aliased path, light-blue → lavender diagonal gradient). Stale cards draw both at ~55 %.
+Gemini card = four-point sparkle (~11 px, anti-aliased path, flat blue). Stale cards draw both at ~55 %.
 Refreshing card (`busy`): the logo hops −round(2·|sin(6t)|) px and both bar tracks show a 14 px white shimmer (alpha ~110) sweeping the 42 px track
 (period 0.9 s, row 2 trails by 0.15 s). No spinner arc. A missing percent shows "…" while refreshing.
 Countdown text right of the bar; percent right-aligned at card.right − 6. Turkish shows "%84", English "84%". The countdown is anchored at the reading time: once a row's reset has passed it reads `now` and the bar shows that window full (0% used) until the next read.
+A stale Claude or Gemini card whose reader needs the user shows two lines (what is wrong, what to do) instead of the numbers (`--shot out.png en --demo-trouble`).
+Card order right to left is always Claude, Codex, Gemini; Claude is always shown.
 Checks: bar fill length per row and card count/positions match the reference within 1 px; mascot body color (217,119,87) is present in every row; the Claude logo shows body color + dark eyes, the Gemini logo is bluish; a 2 % bar is ≥ 5 px.
 
 ## D. Quota scheduling (code review item; too slow to test black-box)
@@ -105,22 +107,29 @@ Checked every 500 ms:
 - Claude read (`claude /usage`, ~300 MB for 4 s) only if: no quota yet and ≥ 5 min since the last try; or Claude Code was busy
   since the last read and ≥ 5 min passed and usage.json is older than 5 min; or state `done` and ≥ 1.5 min and usage.json older
   than 90 s; or a window's reset time has passed since the read and ≥ 2 min; or ≥ 60 min and usage.json older than 1 h.
+- After a failed read (Claude or extras), or one whose window has already ended, the next try is 2, 5, 15, then every 60 min
+  (`retry_wait`). When only the user can fix it (setup, folder trust, signed out): 60 min, except that a change of the
+  timestamp of `~/.claude/.credentials.json` while Claude is signed out reads at once (`tests/recovery.py`).
 - Extras (agy): agy/Antigravity process seen since the last read and ≥ 3 min; or an extras window reset
   and ≥ 2 min; or ≥ 60 min. Process scan every 5 s, ignoring Perch's own probe.
 - Hovering the Claude card only slides out the Gemini card (no read). Clicking the cards refreshes both.
 - A failed provider keeps its last good block in extras.json.
 - Startup: read both, greet, show the extra card for 8 s.
-- Never lag a game or heavy work: every AUTOMATIC read (Claude and extras, incl. the startup read) is skipped for that tick
-  while a full-screen app is in front or free physical RAM is below 700 MB (`defer_reads`); the normal conditions fire again
-  afterwards (a deferred startup read is caught up because no read has happened yet). Reads the user triggers (clicking the
-  cards, menu "Refresh quotas") always run at once. `claude` and `agy` child processes run at IDLE_PRIORITY_CLASS.
+- Never lag a game: every AUTOMATIC read (Claude and extras, incl. the startup read) waits while a full-screen app is in front;
+  a deferred startup read is caught up afterwards. With free physical RAM below 700 MB automatic reads come at most every 15 min
+  (`hold_read`), and the first one after a start does not wait: on an 8 GB computer RAM can stay below that all day. Reads the user
+  triggers (clicking the cards, menu "Refresh quotas") always run at once. `claude` and `agy` child processes run at IDLE_PRIORITY_CLASS.
+- When Windows cannot create the hidden desktop (desktop heap full), the reader uses the normal one; ConPTY shows no window.
 
 ## E. Scene rules (code review item)
 State priority across sessions: wait > tool > think (live = updated < 15 min ago); else `done` if the newest file is < 5 s old,
 `idle` < 180 s, else `sleep`; `done` holds at least 3.5 s; files older than 24 h are deleted. `×N` when N sessions are busy.
 Asleep and calm → 110 ms frames and the working set is trimmed; hidden → no frames, trimmed. Awake → 40 ms frames.
 Hidden while a full-screen window is in front, the taskbar is vertical or auto-hidden.
-Quota drop ≥ 2 while idle → "Nom! <name> −N%"; Claude 5 h drop > 30 → confetti + "Quota reset!"; crossing 90 % used → warning line.
+Quota drop ≥ 2 while idle → "Nom! <name> −N%"; Claude 5 h drop > 30 → confetti + "Quota reset!".
+Once per Claude window (5 h, week), in a quiet moment (not focus, asleep or waiting): ≥ 90 % used → "Claude N% left" plus the other
+tool with the most left if that is ≥ 20 %; else, when it would end more than 10 % of the window before its reset (≥ 10 % used and
+≥ 30 min / 1 day into it) → "At this pace, out by HH:MM". The same forecast turns that countdown amber on every card (`--demo-pace`).
 
 ## Manual checklist (needs mouse, focus or taskbar settings)
 - M1 Hovering the Claude card slides out Gemini; leaving hides it after ~1 s.

@@ -478,6 +478,10 @@ struct WinRect {
 }
 
 fn spot() -> Option<WinRect> {
+    // Tests run the whole program without ever showing it on the user's taskbar
+    if std::env::var_os("PERCH_HIDDEN").is_some() {
+        return None;
+    }
     unsafe {
         let tb = FindWindowW(to_wide("Shell_TrayWnd").as_ptr(), null());
         if tb.is_null() {
@@ -552,9 +556,11 @@ fn free_ram() -> u64 {
     }
 }
 
-/// True when an automatic quota read must wait: a full-screen app (game) is in front or RAM is tight.
-fn defer_reads(fullscreen: bool, avail_bytes: u64) -> bool {
-    fullscreen || avail_bytes < MIN_FREE_RAM
+/// True when an automatic quota read must wait: a full-screen app (game) is in front, or RAM is tight and
+/// the last read was under 15 minutes ago. On an 8 GB computer RAM can be tight all day, so it only slows
+/// the reads down.
+fn hold_read(fullscreen: bool, avail_bytes: u64, minutes_since: f64) -> bool {
+    fullscreen || (avail_bytes < MIN_FREE_RAM && minutes_since < 15.0)
 }
 
 fn fullscreen_app() -> bool {
@@ -667,22 +673,113 @@ struct AppState {
     usage_seen: Option<SystemTime>,
     hook: HWINEVENTHOOK,
     wait_hwnd: usize,
+    waits: Vec<(String,usize,i64)>,
+    accounts: crate::accounts::Monitor,
+    claude_profiles: Vec<(String,PathBuf)>,
+    last_profile_scan: Option<Instant>,
+    claude_active: bool,
+    probe_failed: bool,
     wait_tip_active: bool,
     cur_arrow: HCURSOR,
     cur_hand: HCURSOR,
     focus_setting: FocusSetting,
     deep_work: DeepWorkState,
     claude_stuck: u8,
-    // `at` of the reading a read was last started from: a failed read must not retry every 2 min
-    reset_tried: Option<i64>,
-    extra_reset_tried: Option<i64>,
+    // Failed reads in a row, see retry_wait()
+    claude_fails: u32,
+    extra_fails: u32,
+    // Claude Code's login file when it was last seen signed out: a change means the user signed in
+    login_seen: Option<SystemTime>,
     agy_out: bool,
+    // Per Claude window (5h, week): its reset time and what was said about it (1 pace, 2 nearly used up)
+    warned: [(i64, u8); 2],
+}
+
+/// What is new to say about a window: (its reset time, 1 ends early at this pace / 2 nearly used up).
+/// None when that, or something worse, was already said about the same window.
+fn quota_news(q: &Quota, row: usize, (seen, told): (i64, u8)) -> Option<(i64, u8)> {
+    let (used, text) = if row == 0 { (q.su, &q.sr) } else { (q.wu, &q.wr) };
+    let reset = quota::reset_at(text, q.at)?;
+    let level = if q.row_reset(row) {
+        0
+    } else if used >= 90 {
+        2
+    } else {
+        q.runs_out(row).is_some() as u8
+    };
+    // reset times of one window differ by a few minutes between readings
+    let told = if (seen - reset).abs() < 1800 { told } else { 0 };
+    (level > told).then_some((reset, level))
+}
+
+pub fn left_label(left: i32) -> String {
+    format!("{}{}", lang::pct(left), lang::t(" left", " kaldı"))
+}
+
+/// "At this pace, out by 03:40"
+pub fn pace_text(end: i64, row: usize) -> String {
+    let at = lang::months(&crate::time_util::format_local_reset(end, row == 1));
+    let label = if row == 0 {
+        lang::t("At this pace, out by", "Bu hızla kota biter:")
+    } else {
+        lang::t("At this pace, weekly quota out by", "Bu hızla haftalık kota biter:")
+    };
+    format!("{} {}", label, at)
+}
+
+/// One tool in the tooltip, plus a line when it will not last until its reset.
+pub fn quota_lines(name: &str, q: &Quota) -> Vec<String> {
+    let row = |u: i32, r: &str| match (u, r.is_empty()) {
+        (u, _) if u < 0 => "—".to_string(),
+        (u, true) => left_label(100 - u),
+        (u, false) => format!("{} ({})", left_label(100 - u), lang::months(r)),
+    };
+    let mut out = vec![format!(
+        "{}  ·  {}{}  ·  {}{}  ·  {}",
+        name,
+        lang::t("5 hours: ", "5 saat: "),
+        row(q.su, &q.sr),
+        lang::t("week: ", "hafta: "),
+        row(q.wu, &q.wr),
+        q.age_text()
+    )];
+    for r in 0..2 {
+        if let Some(end) = q.runs_out(r) {
+            out.push(format!("    {}", pace_text(end, r)));
+        }
+    }
+    out
+}
+
+/// Minutes to wait after a failed read. A single failure must not leave a card old for an hour,
+/// and a tool that needs the user (signed out, first-run setup) must not be started over and over.
+fn retry_wait(fails: u32, needs_user: bool) -> f64 {
+    match fails {
+        0 => 0.0,
+        _ if needs_user => 60.0,
+        1 => 2.0,
+        2 => 5.0,
+        3 => 15.0,
+        _ => 60.0,
+    }
+}
+
+/// Only the timestamp is read, never the contents.
+fn login_file_time() -> Option<SystemTime> {
+    fs::metadata(readers::user_profile().join(".claude\\.credentials.json"))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+fn live_state(st:&str,age:i64,valid:bool)->bool{
+    match st {"wait"=>age<900||valid,"think"|"tool"=>age<900,_=>false}
 }
 
 impl AppState {
     fn new(hwnd: HWND, dir: PathBuf) -> Self {
         let seed = unsafe { GetTickCount() as i32 };
         let mut sc = Scene::new(WIN_W, seed);
+        sc.cast = crate::cast::Cast::load(&dir);
         sc.q = Quota::load(&dir);
         sc.extra = Quota::load_extras(&dir);
 
@@ -715,6 +812,7 @@ impl AppState {
             hwnd,
             tooltip,
             tip_cb_size,
+            accounts:crate::accounts::Monitor::new(&dir),
             dir,
             sc,
             res: DrawRes::new(),
@@ -743,15 +841,18 @@ impl AppState {
             usage_seen,
             hook,
             wait_hwnd: 0,
+            waits:vec![],claude_profiles:vec![],last_profile_scan:None,claude_active:false,probe_failed:false,
             wait_tip_active: false,
             cur_arrow,
             cur_hand,
             focus_setting,
             deep_work,
             claude_stuck: 0,
-            reset_tried: None,
-            extra_reset_tried: None,
+            claude_fails: 0,
+            extra_fails: 0,
+            login_seen: None,
             agy_out: false,
+            warned: [(0, 0); 2],
         }
     }
 
@@ -768,9 +869,9 @@ impl AppState {
         }
         self.place(true);
         self.read_states();
-        // Like every automatic read, the startup read waits for a game / heavy work to end
+        // Like every automatic read, the startup read waits for a game to end
         // (watch() then reads soon after, see last_quota / last_extra).
-        if !defer_reads(fullscreen_app(), free_ram()) {
+        if !fullscreen_app() {
             self.refresh_quota();
             self.refresh_extras();
         }
@@ -778,6 +879,9 @@ impl AppState {
         if !self.sc.focus {
             self.sc.greet();
             self.sc.show_extra(8.0);
+        }
+        if spot().is_none() {
+            return; // watch() shows it once there is a place for it
         }
         unsafe {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -862,7 +966,7 @@ impl AppState {
         self.sc.mouse_x = lx;
         self.sc.mouse_y = ly;
         self.sc.hover = self.sc.mascot_rect().contains(lx as i32, ly as i32);
-        let wait_tip = self.sc.hover && self.has_wait_target();
+        let wait_tip = self.sc.hover && self.sc.state=="wait";
         if wait_tip != self.wait_tip_active {
             self.wait_tip_active = wait_tip;
             self.update_tip();
@@ -958,10 +1062,11 @@ impl AppState {
             }
         }
 
+        if !fullscreen {self.sync_accounts(false);}
         self.read_states();
 
         let now = Instant::now();
-        if matches!(self.sc.state.as_str(), "think" | "tool" | "wait" | "done") {
+        if self.claude_active {
             self.claude_used = Some(now);
         }
         if self
@@ -977,16 +1082,23 @@ impl AppState {
         if !self.refreshing {
             if let Ok(m) = fs::metadata(self.dir.join("usage.json")).and_then(|m| m.modified()) {
                 if self.usage_seen != Some(m) {
+                    self.probe_failed=false;
+                    self.claude_fails=0;
                     self.apply_quota();
                     self.update_tip();
                 }
             }
         }
 
+        if !fullscreen {
+            self.warn_quota();
+        }
+
         // Automatic reads never lag a game or heavy work; the normal conditions fire again later.
-        if defer_reads(fullscreen, free_ram()) {
+        if fullscreen {
             return;
         }
+        let ram = free_ram();
 
         let age = self
             .last_quota
@@ -998,16 +1110,21 @@ impl AppState {
             _ => false,
         };
         // last_quota None = the startup read was deferred
+        let signed_in = self.claude_stuck == 3 && login_file_time() != self.login_seen;
         let need_claude = self.last_quota.is_none()
-            || match self.sc.q.as_ref() {
-                None => age > 5.0,
-                Some(q) => {
-                    (claude_after && age > 5.0 && fresh > 300.0)
-                        || (self.sc.state == "done" && age > 1.5 && fresh > 90.0)
-                        || (q.reset_since() && age > 2.0 && self.reset_tried != Some(q.at))
-                        || (age > 60.0 && fresh > 3600.0)
-                }
-            };
+            || signed_in
+            || (!hold_read(fullscreen, ram, age)
+                && age >= retry_wait(self.claude_fails, self.claude_stuck != 0)
+                && match self.sc.q.as_ref() {
+                    _ if self.claude_fails > 0 => true,
+                    None => age > 5.0,
+                    Some(q) => {
+                        (claude_after && age > 5.0 && fresh > 300.0)
+                            || (self.sc.state == "done" && self.claude_active && age > 1.5 && fresh > 90.0)
+                            || (q.reset_since() && age > 2.0)
+                            || (age > 60.0 && fresh > 3600.0)
+                    }
+                });
         if need_claude {
             self.refresh_quota();
         }
@@ -1024,9 +1141,42 @@ impl AppState {
             .sc
             .extra
             .as_ref()
-            .is_some_and(|q| q.reset_since() && self.extra_reset_tried != Some(q.at));
-        if (other_after && eage > 3.0) || (extra_reset && eage > 2.0) || eage > 60.0 {
+            .is_some_and(|q| q.reset_since());
+        if !hold_read(fullscreen, ram, eage)
+            && eage >= retry_wait(self.extra_fails, self.agy_out)
+            && (self.extra_fails > 0 || (other_after && eage > 3.0) || (extra_reset && eage > 2.0) || eage > 60.0)
+        {
             self.refresh_extras();
+        }
+    }
+
+    fn sync_accounts(&mut self,force:bool){
+        let profiles_due=force||self.last_profile_scan.is_none_or(|x|x.elapsed().as_secs()>=30);
+        if profiles_due{
+            self.last_profile_scan=Some(Instant::now());
+            self.claude_profiles=fs::read_dir(self.dir.join("profiles")).into_iter().flatten().flatten()
+                .filter(|e|e.file_type().is_ok_and(|x|x.is_dir()))
+                .filter_map(|e|Some((e.file_name().to_str()?.strip_prefix("claude-")?.to_owned(),e.path()))).take(32).collect();
+            self.claude_profiles.sort();
+        }
+        if self.accounts.tick(force)||profiles_due{
+            let a=self.accounts.selected();
+            self.sc.pin=self.accounts.pinned;
+            let index=self.accounts.rows.iter().position(|x|Some(x)==a).unwrap_or(0);
+            self.sc.profiles.clear();
+            if a.is_some() {
+                let start = (index / 3 * 3).min(self.accounts.rows.len().saturating_sub(3));
+                self.sc.selected = index - start;
+                for row in self.accounts.rows.iter().skip(start).take(3) {
+                    self.sc.profiles.push((row.name.clone(), row.quota()));
+                }
+            }
+            let next=a.map(|x|x.quota());
+            if let (Some(old),Some(new))=(&self.sc.codex,&next){
+                if !self.sc.focus&&(old.su!=new.su||old.wu!=new.wu){self.sc.show_extra(8.)}
+            }
+            self.sc.codex=next;
+            self.update_tip();
         }
     }
 
@@ -1039,7 +1189,9 @@ impl AppState {
         let mut working: i32 = 0;
         let now = now_unix_secs();
 
-        let state_dir = self.dir.join("state");
+        self.waits.clear();
+        for (name,root) in std::iter::once(("",&self.dir)).chain(self.claude_profiles.iter().map(|(n,p)|(n.as_str(),p))){
+        let state_dir = root.join("state");
         if let Ok(entries) = fs::read_dir(&state_dir) {
             for ent in entries.flatten() {
                 let p = ent.path();
@@ -1064,7 +1216,12 @@ impl AppState {
                     let _ = fs::remove_file(&p);
                     continue;
                 }
-                let live = matches!(st_name, "think" | "tool" | "wait") && age < 900;
+                let valid=hwnd_val!=0 && unsafe{IsWindow(hwnd_val as HWND)!=0};
+                let live = live_state(st_name,age,valid);
+                if st_name=="wait"{
+                    let id=p.file_stem().unwrap_or_default().to_string_lossy().chars().take(8).collect::<String>();
+                    self.waits.push((format!("Claude {name} · {id}"),if valid{hwnd_val}else{0},at));
+                }
                 if live {
                     working += 1;
                 }
@@ -1100,6 +1257,28 @@ impl AppState {
             }
         }
 
+        }
+        self.waits.sort_by_key(|w|w.2);
+        let claude_at=newest;
+        self.claude_active=working>0 || (newest>0 && now-newest<5);
+        let mut cx=0;
+        for a in &self.accounts.rows{
+            cx+=a.active as i32;
+            if a.done>newest {newest=a.done;if best.is_none(){best=Some("rest".into())}}
+        }
+        let agy_at = self.accounts.agy;
+        let agy = agy_at>0 && (0..20).contains(&(now-agy_at));
+        let cx_at = self.accounts.rows.iter().map(|a|a.recent).max().unwrap_or(0);
+        let available = [true,self.sc.extra.is_some(),self.sc.codex.is_some()];
+        self.sc.cast.observe(self.sc.t,now,[claude_at,agy_at,cx_at],
+            [working as usize,agy as usize,cx as usize],available,best.as_deref()==Some("wait"));
+        if self.sc.cast.lead!=0 && (cx>0 || agy) {
+            best=Some("tool".into());
+            best_det=if self.sc.cast.lead==2 {"@codex"} else {"@agy"}.into();
+        }
+        if agy_at>newest && best.is_none(){best=Some("rest".into());}
+        newest=newest.max(agy_at);
+        working+=cx+agy as i32;
         let since = (now - newest) as f64;
         let t = self.clock.elapsed().as_secs_f64();
         let mut next = if let Some(ref b) = best {
@@ -1148,21 +1327,49 @@ impl AppState {
         };
         if !self.sc.focus {
             if let Some(ref o) = old {
-                if nq.su + 30 < o.su {
+                if nq.wu>=100 { self.compare(0,Some(o),Some(&nq)); } else if nq.su + 30 < o.su {
                     self.sc.confetti();
                     self.sc
                         .say_text(lang::t("Quota reset!", "Kota yenilendi!"), 4.0);
-                } else if nq.su >= 90 && o.su < 90 {
-                    self.sc.say_text(
-                        lang::t("Quota running low, go easy!", "Kota azaldı, idareli!"),
-                        4.0,
-                    );
                 } else {
                     self.compare(0, Some(o), Some(&nq));
                 }
             }
         }
         self.sc.q = Some(nq);
+    }
+
+    /// Tells once per Claude window that it is nearly used up (and which tool has room), or that it will end
+    /// early at this pace. Waits for a quiet moment, so focus mode or a game only delays it.
+    fn warn_quota(&mut self) {
+        if self.sc.focus || self.sc.say.is_some() || matches!(self.sc.state.as_str(), "wait" | "sleep") {
+            return;
+        }
+        let Some(q) = self.sc.q.as_ref().filter(|q| q.age() < 1200.0) else { return };
+        let mut msg = None;
+        for row in [1, 0] {
+            let Some(news) = quota_news(q, row, self.warned[row]) else { continue };
+            self.warned[row] = news;
+            if msg.is_some() {
+                continue;
+            }
+            msg = Some(if news.1 == 2 {
+                let used = if row == 0 { q.su } else { q.wu };
+                let mut s = format!("Claude {}", left_label(100 - used));
+                let codex = self.accounts.rows.iter().filter_map(|a| a.quota().left()).max();
+                let gemini = self.sc.extra.as_ref().and_then(|q| q.left());
+                let best = [("Codex", codex), ("Gemini", gemini)].into_iter().filter_map(|(n, l)| Some((n, l?)));
+                if let Some((name, left)) = best.max_by_key(|x| x.1).filter(|x| x.1 >= 20) {
+                    s.push_str(&format!(" · {} {}", name, lang::pct(left)));
+                }
+                s
+            } else {
+                pace_text(q.runs_out(row).unwrap_or(news.0), row)
+            });
+        }
+        if let Some(m) = msg {
+            self.sc.say_text(&m, 8.0);
+        }
     }
 
     fn compare(&mut self, card: usize, old: Option<&Quota>, nq: Option<&Quota>) {
@@ -1182,16 +1389,17 @@ impl AppState {
         self.refreshing = true;
         self.sc.refreshing = true;
         self.last_quota = Some(Instant::now());
-        self.reset_tried = self.sc.q.as_ref().map(|q| q.at);
         let dir = self.dir.clone();
         let hwnd_raw = self.hwnd as isize;
         thread::spawn(move || {
+            let snapshot=fs::read(dir.join("usage.json")).ok();
+            let mut failed=true;
             if let Some(json) = readers::read_claude(&dir) {
                 let _g = FILE_LOCK.lock();
-                status::atomic_write(&dir.join("usage.json"), json.as_bytes());
+                failed=!status::publish(&dir,json.as_bytes(),Some(&snapshot)) && fs::read(dir.join("usage.json")).ok()==snapshot;
             }
             unsafe {
-                PostMessageW(hwnd_raw as HWND, WM_APP_QUOTA_DONE, 0, 0);
+                PostMessageW(hwnd_raw as HWND, WM_APP_QUOTA_DONE, failed as usize, 0);
             }
         });
     }
@@ -1203,7 +1411,6 @@ impl AppState {
         self.extra_refreshing = true;
         self.sc.extra_refreshing = true;
         self.last_extra = Some(Instant::now());
-        self.extra_reset_tried = self.sc.extra.as_ref().map(|q| q.at);
         let dir = self.dir.clone();
         let hwnd_raw = self.hwnd as isize;
         thread::spawn(move || {
@@ -1223,7 +1430,12 @@ impl AppState {
         self.apply_quota();
         self.refreshing = false;
         self.sc.refreshing = false;
+        // A reading whose window has already ended does not help either: read again, with the same pauses
+        let bad = self.probe_failed || self.sc.q.as_ref().is_some_and(|q| q.reset_since());
+        self.claude_fails = if bad { self.claude_fails + 1 } else { 0 };
         let stuck = readers::CLAUDE_STUCK.load(Ordering::Relaxed);
+        self.sc.trouble[0] = stuck;
+        self.login_seen = login_file_time();
         if stuck != self.claude_stuck {
             self.claude_stuck = stuck;
             let msg = match stuck {
@@ -1292,8 +1504,13 @@ impl AppState {
         }
         self.extra_refreshing = false;
         self.sc.extra_refreshing = false;
-        let out = fs::read_to_string(self.dir.join("extras.json"))
-            .is_ok_and(|t| t.contains("\"last_error\":\"login\""));
+        let json = fs::read_to_string(self.dir.join("extras.json")).unwrap_or_default();
+        let out = json.contains("\"last_error\":\"login\"");
+        let bad = json.contains("\"last_error\":")
+            || json.contains("\"ok\":false")
+            || self.sc.extra.as_ref().is_some_and(|q| q.reset_since());
+        self.extra_fails = if bad { self.extra_fails + 1 } else { 0 };
+        self.sc.trouble[1] = if out { 3 } else { 0 };
         if out && !self.agy_out {
             self.sc.say_text(
                 lang::t(
@@ -1311,27 +1528,44 @@ impl AppState {
         if self.tooltip.is_null() {
             return;
         }
-        let text = if self.wait_tip_active {
+        let text = if self.wait_tip_active && (self.waits.len()>1 || !self.has_wait_target()){
+            format!("{} ({})",lang::t("Click to see pending approvals","Bekleyen izinler için tıkla"),self.waits.len())
+        }else if self.wait_tip_active {
             lang::t(
                 "Click to open the waiting session",
                 "Bekleyen oturumu açmak için tıkla",
             )
             .to_string()
         } else {
-            let long_name = ["Claude", "Gemini (Antigravity)"];
-            let all = [self.sc.q.as_ref(), self.sc.extra.as_ref()];
-            let fmt_row = |u: i32, rs: &str| -> String {
-                if u < 0 {
-                    "—".to_string()
-                } else {
-                    let mut s = format!("{}{}", lang::pct(100 - u), lang::t(" left", " kaldı"));
-                    if !rs.is_empty() {
-                        s.push_str(&format!(" ({})", lang::months(rs)));
-                    }
-                    s
-                }
-            };
+            // Same order as the cards, from the right: Claude, Codex, Gemini
             let mut lines: Vec<String> = Vec::new();
+            match &self.sc.q {
+                Some(q) => lines.extend(quota_lines("Claude", q)),
+                None if self.claude_stuck == 0 => {
+                    lines.push(lang::t("Claude: quota could not be read", "Claude: kota okunamadı").into())
+                }
+                None => {}
+            }
+            if let Some(tip) = self.stuck_tip() {
+                lines.push(format!("    {}", tip));
+            } else if self.probe_failed && self.sc.q.is_some() {
+                lines.push(format!("    {}", lang::t("Last refresh failed, trying again soon", "Son yenileme olmadı, birazdan yine denenecek")));
+            }
+            for (n, path) in &self.claude_profiles {
+                if let Some(q) = Quota::load(path) {
+                    lines.extend(quota_lines(&format!("Claude · {}", n), &q));
+                }
+            }
+            for a in &self.accounts.rows {
+                let mark = if self.accounts.selected().is_some_and(|s| s.name == a.name) { "●" } else { "○" };
+                lines.extend(quota_lines(&format!("{} Codex · {}", mark, a.name), &a.quota()));
+            }
+            if let Some(q) = &self.sc.extra {
+                lines.extend(quota_lines("Gemini (Antigravity)", q));
+                if let Some(pool) = &q.pool {
+                    lines.extend(quota_lines(lang::t("    Antigravity Claude/GPT pool", "    Antigravity Claude/GPT havuzu"), pool));
+                }
+            }
             if self.sc.focus {
                 let focus_line = match self.focus_setting {
                     FocusSetting::On => lang::t("Focus mode", "Odak modu"),
@@ -1339,44 +1573,10 @@ impl AppState {
                 };
                 lines.push(focus_line.to_string());
             }
-            for i in 0..2 {
-                let Some(q) = all[i] else {
-                    if i == 0 {
-                        lines.push(self.stuck_tip().unwrap_or_else(|| {
-                            lang::t("Claude: quota could not be read", "Claude: kota okunamadı")
-                                .to_string()
-                        }));
-                    }
-                    continue;
-                };
-                lines.push(format!(
-                    "{}  ·  {}{}  ·  {}{}",
-                    long_name[i],
-                    lang::t("5 hours: ", "5 saat: "),
-                    fmt_row(q.su, &q.sr),
-                    lang::t("week: ", "hafta: "),
-                    fmt_row(q.wu, &q.wr)
-                ));
-                if i == 0 {
-                    if let Some(tip) = self.stuck_tip() {
-                        lines.push(format!("    {}", tip));
-                    }
-                }
-                if let Some(ref pool) = q.pool {
-                    lines.push(format!(
-                        "    {}  ·  {}{}  ·  {}{}",
-                        lang::t("Antigravity Claude/GPT pool", "Antigravity Claude/GPT havuzu"),
-                        lang::t("5 hours: ", "5 saat: "),
-                        fmt_row(pool.su, &pool.sr),
-                        lang::t("week: ", "hafta: "),
-                        fmt_row(pool.wu, &pool.wr)
-                    ));
-                }
-            }
             lines.push(
                 lang::t(
-                    "Click Claude: pet it · Hover the quota: see all · Click it: refresh all",
-                    "Claude'a tıkla: sev · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile",
+                    "Click the pet · Hover the quota: see all · Click it: refresh all",
+                    "Maskotu sev · Kotanın üstüne gel: hepsini gör · Tıkla: hepsini yenile",
                 )
                 .to_string(),
             );
@@ -1418,6 +1618,43 @@ impl AppState {
             }
             let tr = lang::is_tr();
             let auto = auto_start_get();
+            // The timers keep running while the menu is open: act on the lists the user saw
+            let shown_waits = self.waits.clone();
+            let shown_rows: Vec<String> = self.accounts.rows.iter().map(|a| a.name.clone()).collect();
+            let providers=CreatePopupMenu();
+            if !providers.is_null() {
+                let labels=[lang::t("Auto · recent activity","Otomatik · son yoğun kullanım"),"Claude","Antigravity","Codex"];
+                for (i,label) in labels.iter().enumerate() {
+                    let checked=self.sc.cast.fixed.map_or(0,|v|v+1)==i;
+                    AppendMenuW(providers,MF_STRING | if checked {MF_CHECKED} else {0},2200+i,to_wide(label).as_ptr());
+                }
+                AppendMenuW(menu,MF_POPUP,providers as usize,to_wide(lang::t("Primary quota","Ana kota")).as_ptr());
+            }
+            let cx=CreatePopupMenu();
+            if !cx.is_null(){
+                let item=|id:usize,label:&str,selected:bool|{
+                    AppendMenuW(cx,MF_STRING|if selected{MF_CHECKED}else{0},id,to_wide(&label.replace('&',"&&")).as_ptr());
+                };
+                item(2000,lang::t("Auto · latest active profile","Otomatik · son etkin profil"),self.accounts.mode=="*");
+                for (i,a) in self.accounts.rows.iter().enumerate(){
+                    item(2100+i,&a.summary(),self.accounts.mode==format!("+{}",a.name));
+                }
+                item(2001,lang::t("Pin Codex card","Codex kartını sabitle"),self.accounts.pinned);
+                item(2002,lang::t("Off · stop reading logs","Kapalı · kayıt okumayı durdur"),self.accounts.mode=="-");
+                AppendMenuW(menu,MF_POPUP,cx as usize,to_wide(lang::t("Codex profiles","Codex profilleri")).as_ptr());
+            }
+            if !self.waits.is_empty(){
+                let sub=CreatePopupMenu();
+                if !sub.is_null(){
+                    for (i,(label,target,at)) in self.waits.iter().take(100).enumerate(){
+                        let flags=if *target==0{windows_sys::Win32::UI::WindowsAndMessaging::MF_GRAYED}else{0};
+                        let age=(now_unix_secs()-at).max(0)/60;
+                        let suffix=if *target==0{lang::t(" · unverified"," · doğrulanamadı")}else{""};
+                        AppendMenuW(sub,MF_STRING|flags,3000+i,to_wide(&format!("{label} · {age}m{suffix}")).as_ptr());
+                    }
+                    AppendMenuW(menu,MF_POPUP,sub as usize,to_wide(&format!("{} ({})",lang::t("Pending approvals","Bekleyen izinler"),self.waits.len())).as_ptr());
+                }
+            }
 
             AppendMenuW(
                 focus_sub,
@@ -1515,7 +1752,32 @@ impl AppState {
             DestroyMenu(menu);
 
             match cmd {
+                2200..=2203=>{
+                    self.sc.cast.fixed=(cmd as usize).checked_sub(2201);
+                    let value=self.sc.cast.fixed.map_or("auto".to_owned(),|i|i.to_string());
+                    let _=status::atomic_write(&self.dir.join("provider.txt"),value.as_bytes());
+                    self.read_states();
+                    self.sc.show_extra(3.);
+                }
+                2000..=2002|2100..=2131=>{
+                    match cmd{
+                        2000=>self.accounts.mode="*".into(),
+                        2001=>{self.accounts.pinned=!self.accounts.pinned;if self.accounts.mode=="-"{self.accounts.mode="*".into()}},
+                        2002=>self.accounts.mode="-".into(),
+                        _=>if let Some(name)=shown_rows.get((cmd-2100) as usize){self.accounts.mode=format!("+{name}")}
+                    }
+                    self.accounts.save(&self.dir);
+                    self.sync_accounts(true);
+                    self.sc.show_extra(8.);
+                }
+                3000..=3099=>{
+                    if let Some((_,target,_))=shown_waits.get((cmd-3000) as usize){
+                        let hwnd=*target as HWND;
+                        if IsWindow(hwnd)!=0{if IsIconic(hwnd)!=0{ShowWindow(hwnd,SW_RESTORE);}SetForegroundWindow(hwnd);}
+                    }
+                }
                 IDM_REFRESH => {
+                    self.sync_accounts(true);
                     self.refresh_quota();
                     self.refresh_extras();
                 }
@@ -1567,12 +1829,22 @@ impl AppState {
     }
 
     fn on_left_click(&mut self, x: i32, y: i32) {
+        if let Some(i) = self.sc.profile_at(x) {
+            let mode = format!("+{}", self.sc.profiles[i].0);
+            self.accounts.mode = if self.accounts.mode == mode { "*".into() } else { mode };
+            self.accounts.save(&self.dir);
+            self.sync_accounts(true);
+            return;
+        }
         if x > WIN_W - self.sc.panel() {
+            self.sync_accounts(true);
             self.refresh_quota();
             self.refresh_extras();
             self.sc.show_extra(10.0);
         } else if self.sc.mascot_rect().contains(x, y) {
-            if self.has_wait_target() {
+            if (self.waits.len()>1||!self.has_wait_target()) && self.sc.state=="wait"{
+                self.show_context_menu();
+            }else if self.has_wait_target() {
                 let target = self.wait_hwnd as HWND;
                 unsafe {
                     if IsIconic(target) != 0 {
@@ -1719,6 +1991,7 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_APP_QUOTA_DONE => {
+                app.probe_failed=wparam!=0;
                 app.on_quota_done();
                 return 0;
             }
@@ -1804,19 +2077,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defer_reads_for_fullscreen_or_low_ram() {
+    fn failed_reads_retry_soon_then_calm_down() {
+        let w: Vec<f64> = (0..6).map(|n| retry_wait(n, false)).collect();
+        assert_eq!(w, [0.0, 2.0, 5.0, 15.0, 60.0, 60.0]);
+        assert_eq!(retry_wait(1, true), 60.0);
+        assert_eq!(retry_wait(0, true), 0.0);
+    }
+
+    #[test]
+    fn quota_news_is_told_once_per_window() {
+        let now = crate::time_util::now_unix_secs();
+        let q = |su: i32, mins: i64| Quota {
+            su,
+            wu: 5,
+            sr: crate::time_util::format_local_reset(now + mins * 60, false),
+            wr: String::new(),
+            at: now,
+            pool: None,
+        };
+        assert_eq!(quota_news(&q(20, 200), 0, (0, 0)), None);
+        let pace = quota_news(&q(60, 200), 0, (0, 0)).unwrap();
+        assert_eq!(pace.1, 1);
+        assert_eq!(quota_news(&q(65, 198), 0, pace), None); // same window
+        let low = quota_news(&q(92, 190), 0, pace).unwrap();
+        assert_eq!(low.1, 2);
+        assert_eq!(quota_news(&q(95, 185), 0, low), None);
+        assert_eq!(quota_news(&q(60, 185), 0, low), None); // never back to the milder one
+        assert!(quota_news(&q(91, 290), 0, low).is_some()); // the next window
+        assert_eq!(quota_news(&q(95, 100), 1, (0, 0)), None); // no reset known for the week
+    }
+
+    #[test]
+    fn low_ram_slows_reads_but_never_stops_them() {
         const GB: u64 = 1024 * 1024 * 1024;
-        assert!(!defer_reads(false, 8 * GB));
-        assert!(defer_reads(true, 8 * GB));
-        assert!(!defer_reads(false, GB));
-        assert!(defer_reads(false, GB / 2));
-        assert!(defer_reads(true, GB));
-        // Limit is 700 MB: just below defers, exactly at it reads.
-        assert!(defer_reads(false, MIN_FREE_RAM - 1));
-        assert!(!defer_reads(false, MIN_FREE_RAM));
-        assert_eq!(MIN_FREE_RAM, 700 * 1024 * 1024);
-        // Unknown RAM (u64::MAX) never defers by itself.
-        assert!(!defer_reads(false, u64::MAX));
+        // A full-screen app always wins
+        assert!(hold_read(true, 8 * GB, 1e9));
+        assert!(!hold_read(false, 8 * GB, 0.0));
+        assert!(!hold_read(false, MIN_FREE_RAM, 0.0));
+        assert!(hold_read(false, MIN_FREE_RAM - 1, 14.9));
+        assert!(!hold_read(false, MIN_FREE_RAM - 1, 15.0));
+        // Nothing read yet: the first read does not wait for memory
+        assert!(!hold_read(false, 0, 1e9));
     }
 
     #[test]
@@ -1907,4 +2208,12 @@ mod tests {
         assert!(!deep_work_step(&mut st, 1999.0, 0.0, Some(200)));
         assert!(deep_work_step(&mut st, 2000.0, 0.0, Some(200)));
     }
+}
+
+#[test]
+fn wait_outlives_busy_timeout() {
+    assert!(live_state("wait", 960, true));
+    assert!(!live_state("wait", 960, false));
+    assert!(!live_state("tool", 960, true));
+    assert!(live_state("wait", 15, false));
 }

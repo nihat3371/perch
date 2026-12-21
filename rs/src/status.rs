@@ -82,6 +82,20 @@ fn parse_reset(obj: &serde_json::Map<String, serde_json::Value>, include_day: bo
     format_local_reset(v as i64, include_day)
 }
 
+// Both CLI and GUI processes use the same short OS file lock. Never hold it while probing.
+pub fn publish(dir:&Path,bytes:&[u8],expected:Option<&Option<Vec<u8>>>)->bool{
+    use std::os::windows::fs::OpenOptionsExt;
+    let usage=dir.join("usage.json");
+    for _ in 0..20{
+        if let Ok(_lock)=fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(dir.join("usage.lock")){
+            if expected.is_some_and(|old| *old!=fs::read(&usage).ok()){return false}
+            return atomic_write(&usage,bytes)
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
 pub fn run(dir: &Path) -> i32 {
     let raw = read_stdin_bytes();
     if raw.is_empty() {
@@ -113,8 +127,7 @@ pub fn run(dir: &Path) -> i32 {
         "{{\"session\": {{\"used\": {}, \"reset\": {}}}, \"week\": {{\"used\": {}, \"reset\": {}}}, \"at\": {}, \"src\": \"statusline\"}}",
         su, sr_json, wu, wr_json, now
     );
-    let usage_path = dir.join("usage.json");
-    if !atomic_write(&usage_path, json.as_bytes()) {
+    if !publish(dir, json.as_bytes(),None) {
         return 0;
     }
 
@@ -122,7 +135,7 @@ pub fn run(dir: &Path) -> i32 {
     let line = format!(
         "✻ {}{}  ·  {}{}{}",
         lang::t("5h ", "5s "),
-        lang::pct(100 - su),
+        lang::pct(if wu>=100 {0} else {100 - su}),
         lang::t("wk ", "hf "),
         lang::pct(100 - wu),
         lang::t(" left", " kaldı")

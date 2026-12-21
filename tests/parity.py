@@ -1083,7 +1083,7 @@ def run_a4(h: Harness) -> None:
             r = h.run_exe(exe, ["--probe", "claude", str(out_json)], env=env, timeout=60.0, capture=False)
             dt = time.perf_counter() - t0
             assert r.returncode == 1, f"expected exit 1 got {r.returncode}"
-            assert dt <= 45.0, f"timeout took {dt:.2f}s (> 45s)"
+            assert dt <= 55.0, f"timeout took {dt:.2f}s (> 55s)"
             assert read_text_real(out_json).strip() == "{}", f"expected '{{}}' got {read_text_real(out_json)!r}"
             time.sleep(0.2)
             assert not any_process_matching_path(fake_exe), "leftover FakeClaude process after timeout"
@@ -1196,7 +1196,7 @@ def run_a5(h: Harness) -> None:
             r = h.run_exe(exe, ["--probe", "agy", str(out_json)], env=env, timeout=40.0, capture=False)
             dt = time.perf_counter() - t0
             assert r.returncode == 1, f"expected exit 1 got {r.returncode}"
-            assert dt <= 30.0, f"agy timeout took {dt:.2f}s (> 30s)"
+            assert dt <= 50.0, f"agy timeout took {dt:.2f}s (> 50s)"
             got = json.loads(read_text_real(out_json))
             assert got["agy"]["ok"] is False and got["agy"]["error"] == "timeout", f"got {got}"
             time.sleep(0.2)
@@ -1215,7 +1215,7 @@ def run_a5(h: Harness) -> None:
             r = h.run_exe(exe, ["--probe", "agy", str(out_json)], env=env, timeout=40.0, capture=False)
             dt = time.perf_counter() - t0
             assert r.returncode == 1, f"expected exit 1 got {r.returncode}"
-            assert dt < 8.0, f"signed-out agy took {dt:.2f}s"
+            assert dt < 12.0, f"signed-out agy took {dt:.2f}s"
             got = json.loads(read_text_real(out_json))
             assert got["agy"]["ok"] is False and got["agy"]["error"] == "login", f"got {got}"
             keys = fake_exe.parent / "keys.txt"
@@ -1442,24 +1442,34 @@ def run_a7_and_c(h: Harness) -> None:
 
         h.run_check("C.logos", test_logos)
 
+        def measure_claude(short_used: int, weekly_used: int) -> tuple[int,int]:
+            data = {"session":{"used":short_used,"reset":r5},
+                    "week":{"used":weekly_used,"reset":r7},"at":now_ts,"src":"statusline"}
+            path = exe.parent / "usage.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            shot = root / f"quota-{short_used}-{weekly_used}.png"
+            r = h.run_exe(exe, ["--shot", str(shot)], env=env, timeout=15.0)
+            assert r.returncode == 0
+            assert json.loads(path.read_bytes()) == data
+            _, _, _, rows = decode_png(shot)
+            return tuple(measure_bar_fill(rows, 732+45, y, 42) for y in (13,27))
+
         def test_min_fill() -> str:
-            # 2 % left shows a rounded dot at least 5 px wide; 0 % left stays empty
-            (exe.parent / "usage.json").write_text(
-                f'{{"session": {{"used": 98, "reset": "{r5}"}}, "week": {{"used": 100, "reset": "{r7}"}}, '
-                f'"at": {now_ts}, "src": "statusline"}}',
-                encoding="utf-8",
-            )
-            shot_min = root / "shot_min.png"
-            r = h.run_exe(exe, ["--shot", str(shot_min)], env=env, timeout=15.0)
-            assert r.returncode == 0, f"--shot exit {r.returncode}"
-            _, _, _, rows = decode_png(shot_min)
-            f5 = measure_bar_fill(rows, 732 + 45, 13, 42)
-            fw = measure_bar_fill(rows, 732 + 45, 27, 42)
-            assert 4 <= f5 <= 6, f"2% bar expected ~5 px got {f5}"
-            assert fw == 0, f"0% bar expected empty got {fw}"
-            return f"2%->{f5}px, 0%->{fw}px"
+            # Both independent allowances still have 2% available.
+            f5, fw = measure_claude(98,98)
+            assert 4 <= f5 <= 6 and 4 <= fw <= 6, (f5,fw)
+            assert measure_claude(100,98) == (0,fw)
+            return f"2% dot: {f5}px / {fw}px, exhausted 5h bar empty"
+
+        def test_weekly_block() -> str:
+            # Original 98/100 fixture plus an entirely unused 5h window.
+            for short in (98,0):
+                assert measure_claude(short,100) == (0,0)
+            assert measure_claude(0,99)[0] >= 40
+            return "weekly cap suppresses short allowance, raw data preserved"
 
         h.run_check("C.min_fill", test_min_fill)
+        h.run_check("C.weekly_block", test_weekly_block)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

@@ -1,8 +1,17 @@
 *.exe
 state/
 usage.json
+accounts.txt
+provider.txt
+profiles/
+usage.lock
+*.bak
+*.old
+*.rollback
 extras.json
 __pycache__/
 extras.tmp
 go.tmp
 rs/target/
+
+CLAUDE.md

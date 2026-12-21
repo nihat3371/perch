@@ -295,6 +295,14 @@ fn stuck_reason(screen: &str) -> u8 {
     }
 }
 
+/// The last failed screen, for finding out why a read failed. Local file, overwritten every time.
+fn claude_debug(step: &str, screen: &str) {
+    let _ = fs::write(
+        std::env::temp_dir().join("perch-claude-debug.txt"),
+        format!("{} {step}\n{screen}", now_unix_secs()),
+    );
+}
+
 pub fn read_claude(exe_dir: &Path) -> Option<String> {
     let exe = user_profile().join(".local\\bin\\claude.exe");
     if !exe.is_file() {
@@ -308,19 +316,25 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
         ("CLAUDE_CODE_CHILD_SESSION", "1"),
     ];
     let sw = Instant::now();
-    let Ok(mut pty) = Pty::start(&exe.to_string_lossy(), "", cwd.as_deref(), &env, 140, 50, true) else {
-        CLAUDE_STUCK.store(0, Ordering::Relaxed);
-        return None;
+    let mut pty = match Pty::start(&exe.to_string_lossy(), "", cwd.as_deref(), &env, 140, 50, true) {
+        Ok(p) => p,
+        Err(e) => {
+            claude_debug("start failed", &e);
+            CLAUDE_STUCK.store(0, Ordering::Relaxed);
+            return None;
+        }
     };
 
     // Login, setup and trust screens take Enter (and Esc) as a choice: browser sign-in, a style,
     // trusting the folder. Keys go in only once the prompt is up; on those screens nothing is typed.
+    // Generous limits: with little free memory a start that takes 3 s can take over 20.
     let mut ready = false;
-    while sw.elapsed().as_secs_f64() < 25.0 {
+    while sw.elapsed().as_secs_f64() < 45.0 {
         thread::sleep(Duration::from_millis(250));
         let j = strip_claude_ansi(&pty.text());
         let stuck = stuck_reason(&j);
         if stuck != 0 {
+            claude_debug("start", &j);
             pty.kill();
             CLAUDE_STUCK.store(stuck, Ordering::Relaxed);
             return None;
@@ -353,6 +367,7 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
         }
     }
     if !ready {
+        claude_debug("not ready", &strip_claude_ansi(&pty.text()));
         pty.kill();
         CLAUDE_STUCK.store(0, Ordering::Relaxed);
         return None;
@@ -367,7 +382,8 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
     thread::sleep(Duration::from_millis(600));
     pty.write("\r");
 
-    while sw.elapsed().as_secs_f64() < 40.0 {
+    let asked = Instant::now();
+    while asked.elapsed().as_secs_f64() < 30.0 {
         thread::sleep(Duration::from_millis(500));
         let t = strip_claude_ansi(&pty.text());
         let r = stuck_reason(&t);
@@ -389,6 +405,7 @@ pub fn read_claude(exe_dir: &Path) -> Option<String> {
         }
     }
     let last = strip_claude_ansi(&pty.text());
+    claude_debug("no usage", &last);
     let r = stuck_reason(&last);
     if r != 0 {
         stuck = r;
@@ -615,10 +632,10 @@ fn read_agy_once(exe: &Path, timeout_secs: f64, hidden: bool) -> Value {
     // Keys go in only at the real prompt. On the login menu an Enter picks "Google OAuth"
     // and opens a sign-in page in the user's browser, so a signed-out agy is left alone.
     // agy draws the login menu for a moment at every start, before it loads the saved token,
-    // so only a menu still up after 4 s without the prompt means signed out.
+    // so only a menu still up after 8 s without the prompt means signed out.
     let mut ready = false;
     let mut login_since: Option<Instant> = None;
-    while sw.elapsed().as_secs_f64() < 12.0 {
+    while sw.elapsed().as_secs_f64() < 40.0 {
         let joined = strip_agy_ansi(&pty.text());
         if joined.contains("Failed to load user32") {
             pty.kill();
@@ -630,7 +647,7 @@ fn read_agy_once(exe: &Path, timeout_secs: f64, hidden: bool) -> Value {
         }
         if agy_signed_out(&joined) {
             let t = *login_since.get_or_insert_with(Instant::now);
-            if t.elapsed().as_secs_f64() > 4.0 {
+            if t.elapsed().as_secs_f64() > 8.0 {
                 pty.kill();
                 return json!({ "ok": false, "groups": [], "error": "login" });
             }
@@ -649,7 +666,8 @@ fn read_agy_once(exe: &Path, timeout_secs: f64, hidden: bool) -> Value {
     pty.write("\r");
 
     let mut groups = parse_agy(&strip_agy_ansi(&pty.text()), now_unix_f64());
-    while sw.elapsed().as_secs_f64() < timeout_secs {
+    let asked = Instant::now();
+    while asked.elapsed().as_secs_f64() < timeout_secs {
         let screen = strip_agy_ansi(&pty.text());
         groups = parse_agy(&screen, now_unix_f64());
         // The footer is drawn after every group, so the screen is complete (a full pool shows no "Refreshes in").
@@ -675,7 +693,7 @@ fn agy_signed_out(screen: &str) -> bool {
 }
 
 pub fn read_extras_json() -> String {
-    let agy = read_agy_block(25.0);
+    let agy = read_agy_block(30.0);
     let obj = json!({ "updated": now_unix_f64(), "agy": agy });
     obj.to_string()
 }
@@ -702,7 +720,7 @@ pub fn probe(exe_dir: &Path, kind: &str, out_path: &str) -> i32 {
                 let d = exe_dir.to_path_buf();
                 thread::spawn(move || read_claude(&d))
             });
-            let agy = read_agy_block(25.0);
+            let agy = read_agy_block(30.0);
             if let Some(h) = side {
                 let _ = h.join();
             }

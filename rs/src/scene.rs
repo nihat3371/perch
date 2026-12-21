@@ -270,12 +270,20 @@ pub fn clamp_f32(v: f64, a: f64, b: f64) -> f32 {
 }
 
 pub struct Scene {
+    /// Claude, Antigravity: 0 fine, 1 needs setup, 2 folder not trusted, 3 signed out
+    pub trouble: [u8; 2],
+    pub cast: crate::cast::Cast,
     pub width: i32,
     pub height: i32,
     pub state: String,
     pub detail: String,
     pub busy: i32,
     pub q: Option<Quota>,
+    pub codex: Option<Quota>,
+    pub profiles: Vec<(String, Quota)>,
+    pub selected: usize,
+    pub overview_until: f64,
+    pub pin: bool,
     pub extra: Option<Quota>,
     pub refreshing: bool,
     pub extra_refreshing: bool,
@@ -325,12 +333,14 @@ impl Scene {
             *s = (x, y);
         }
         Self {
-            width: w,
+            trouble: [0; 2],
+            cast: Default::default(), width: w,
             height: 40,
             state: "sleep".to_string(),
             detail: String::new(),
             busy: 0,
             q: None,
+            codex: None, profiles: Vec::new(), selected: 0, overview_until: 0.,pin:false,
             extra: None,
             refreshing: false,
             extra_refreshing: false,
@@ -371,9 +381,39 @@ impl Scene {
         }
     }
 
+    pub fn overview(&self) -> bool {
+        self.profiles.len() > 1 && self.t < self.overview_until && self.vis >= 0.99
+    }
+
+    pub fn profile_at(&self, x: i32) -> Option<usize> {
+        let dx = self.width - 195 - x;
+        if !self.overview() || dx < 0 || dx % 134 >= 128 { return None; }
+        let i = (dx / 134) as usize;
+        (i < self.profiles.len()).then(|| self.profiles.len() - 1 - i)
+    }
+
     pub fn panel(&self) -> i32 {
-        let n = if self.extra.is_some() { ease(self.vis) } else { 0.0 };
-        (202.0 + n * 190.0) as i32
+        (12. + self.cards().into_iter().map(|i|self.span(i)).sum::<f32>()) as i32
+    }
+
+    pub fn cards(&self) -> [usize;3] {
+        // Right to left. A fixed order: cards must not trade places while the user reads them.
+        [0,2,1]
+    }
+
+    pub fn span(&self,i:usize) -> f32 {
+        if (i==2 && self.codex.is_none()) || (i==1 && self.extra.is_none()) {return 0.;}
+        if i==2 && self.overview(){return 134.*self.profiles.len() as f32;}
+        if i==self.cast.primary || i==0 || (i==2 && self.pin) {190.} else {190.*ease(self.vis)}
+    }
+
+    pub fn lead_x(&self) -> f32 {
+        let min = 2.+self.cast.followers().count() as f32*39.;
+        (self.mx as f32).max(min).min((self.width-self.panel()-SW-2) as f32)
+    }
+
+    pub fn pet_quota(&self)->Option<&Quota>{
+        match self.cast.lead {1=>self.extra.as_ref(),2=>self.codex.as_ref(),_=>self.q.as_ref()}
     }
 
     pub fn show_extra(&mut self, secs: f64) {
@@ -402,7 +442,7 @@ impl Scene {
         } else {
             self.state == "sleep" && !self.yawn_to_sleep
         };
-        still
+        still && self.cast.progress(self.t)>=1.
             && self.parts.is_empty()
             && (self.focus || self.say.is_none())
             && self.vis == 0.0
@@ -431,7 +471,7 @@ impl Scene {
 
     pub fn mascot_rect(&self) -> RectI {
         RectI {
-            x: (self.mx as i32) - 2,
+            x: self.lead_x() as i32 - 2,
             y: self.height - 32,
             w: SW + 4,
             h: 30,
@@ -696,7 +736,7 @@ impl Scene {
         if self.say.is_some() && self.t > self.say_until {
             self.say = None;
         }
-        let target = if self.extra.is_some() && self.t < self.extra_until {
+        let target = if (self.extra.is_some() || self.codex.is_some()) && self.t < self.extra_until {
             1.0f32
         } else {
             0.0f32
@@ -830,7 +870,7 @@ impl Scene {
                     && self.say.is_none()
                     && !matches!(self.act.as_str(), "stretch" | "yawn" | "star")
                 {
-                    let use_full = self.q.as_ref().is_some_and(|q| q.su == 0)
+                    let use_full = self.pet_quota().is_some_and(|q| q.su == 0 && q.wu<100)
                         && self.rnd.next_max(2) == 0;
                     let line = if use_full {
                         let ls = full_lines();

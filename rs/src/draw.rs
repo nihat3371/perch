@@ -16,7 +16,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipSetStringFormatAlign, GdipSetStringFormatLineAlign, GdipSetTextRenderingHint,
     GdipTranslateWorldTransform, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
     GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen,
-    GpSolidFill, GpStringFormat, LinearGradientModeBackwardDiagonal, WrapModeTileFlipXY, LinearGradientModeHorizontal, MatrixOrderPrepend, PointF, RectF,
+    GpSolidFill, GpStringFormat, WrapModeTileFlipXY, LinearGradientModeHorizontal, MatrixOrderPrepend, PointF, RectF,
     SmoothingModeAntiAlias, SmoothingModeNone, StringAlignmentCenter, StringAlignmentFar,
     TextRenderingHintClearTypeGridFit, UnitPoint, UnitWorld, WrapModeTile,
 };
@@ -24,7 +24,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use crate::lang::{self, to_wide};
 use crate::quota::{self, Quota};
 use crate::scene::{
-    clamp_f32, ease, think_words, tool_text, PartKind, Rgb, Scene, BODY, EYE, LEG, S, SPIN, SW,
+    clamp_f32, think_words, tool_text, PartKind, Rgb, Scene, BODY, EYE, LEG, S, SPIN, SW,
 };
 
 // Standard GDI+ PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
@@ -341,7 +341,15 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
     }
 
     // pose
-    let ox = sc.mx as f32;
+    let ox = sc.lead_x();
+    let phase = if sc.focus {1.} else {sc.cast.progress(t)};
+    let pet = if phase<0.5 {sc.cast.old} else {sc.cast.lead};
+    for (slot,id) in sc.cast.followers().enumerate(){
+        if phase<0.5 && id==pet {continue;}
+        let clock=t+slot as f64*0.37;
+        let bob=if sc.focus {0.} else {(clock*if id==1{5.}else{9.}).sin().abs() as f32*4.};
+        companion(g,id,ox-39.*(slot+1) as f32+4.,h as f32-28.-bob,2.5,clock,"open",0.,!sc.focus,false);
+    }
     let mut hop = 0.0f32;
     let mut arms = "side";
     let mut eyes = "open";
@@ -487,7 +495,8 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
     } else {
         0.0
     };
-    let oy = base_y - hop + sleep_off;
+    let jump = (phase*std::f32::consts::PI).sin().max(0.);
+    let oy = base_y - hop + sleep_off - jump*6.;
 
     // shadow
     {
@@ -507,6 +516,14 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
         GdipDeleteBrush(sh as *mut GpBrush);
     }
 
+    let mut transform=0;
+    if phase<1. {
+        let size = 1.-0.82*jump.powi(4);
+        GdipSaveGraphics(g,&mut transform);
+        GdipTranslateWorldTransform(g,(ox+21.)*(1.-size),(oy+9.)*(1.-size),MatrixOrderPrepend);
+        windows_sys::Win32::Graphics::GdiPlus::GdipScaleWorldTransform(g,size,size,MatrixOrderPrepend);
+    }
+    if pet==0 {
     // mascot body, arms, legs, eyes, blush, sweat, prop
     let bb = solid_brush(argb(255, BODY));
     let lb = solid_brush(argb(255, LEG));
@@ -606,11 +623,18 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
         GdipDeleteBrush(pb as *mut GpBrush);
     }
 
+    GdipDeleteBrush(bb as *mut GpBrush);
+    GdipDeleteBrush(lb as *mut GpBrush);
+    GdipDeleteBrush(eb as *mut GpBrush);
+    } else {
+        let bob=if pet==1 && !sc.focus && legs {2.*(t*4.).sin() as f32} else {0.};
+        companion(g,pet,ox,oy-7.+bob,3.,t,eyes,edx,walk_legs || (pet==1 && !sc.focus && legs),false);
+    }
     if sc.focus {
         draw_headphones(g, ox, oy);
     }
 
-    if sc.q.as_ref().is_some_and(|q| q.su >= 90) && sc.act != "sleep" {
+    if sc.pet_quota().is_some_and(|q| q.su >= 90) && sc.act != "sleep" {
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         let d = solid_brush(argb4(255, 130, 190, 245));
         GdipFillEllipse(
@@ -627,9 +651,16 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
 
     draw_prop(g, prop, ox, oy, t);
 
-    GdipDeleteBrush(bb as *mut GpBrush);
-    GdipDeleteBrush(lb as *mut GpBrush);
-    GdipDeleteBrush(eb as *mut GpBrush);
+    if phase<1. {
+        GdipRestoreGraphics(g,transform);
+        for i in 0..9 {
+            let a=i as f32*std::f32::consts::TAU/9.+phase*2.;
+            let radius=9.+phase*16.;
+            let color=[0xf69a70,0x4f8bf6,0x6d6fe0][if i%2==0 {sc.cast.old}else{sc.cast.lead}];
+            fill_rect_color(g,((jump*255.) as u32)<<24 | color,
+                (ox+20.+a.cos()*radius).round(),(oy+9.+a.sin()*radius*0.6).round(),3.,3.);
+        }
+    }
 
     if wish_sparkle {
         let pulse = 0.65 + 0.35 * ((t * 6.0).sin() as f32);
@@ -747,13 +778,16 @@ pub unsafe fn draw_scene(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &Draw
         text = Some(format!("{}…", words[((t / 4.0) as usize) % words.len()]));
         spin = true;
     } else if sc.state == "tool" {
-        text = Some(tool_text(&sc.detail).to_string());
+        text = Some(if sc.detail=="@agy" {lang::t("Antigravity working","Antigravity çalışıyor").into()} else if sc.detail=="@codex" {lang::t("Codex working","Codex çalışıyor").into()}else{tool_text(&sc.detail).to_string()});
         spin = true;
     } else if sc.state == "wait" {
         text = Some(lang::t("Waiting for you!", "Seni bekliyor!").to_string());
         fill = Rgb::new(250, 205, 80);
     } else if sc.state == "done" && sc.say.is_none() {
         text = Some(lang::t("Done ✓", "Bitti ✓").to_string());
+    }
+    if sc.state=="tool" && sc.cast.followers().count()>0 {
+        text=Some(lang::t("Working together","Birlikte çalışıyor").into());
     }
     if (sc.state == "think" || sc.state == "tool") && sc.busy > 1 {
         if let Some(ref mut s) = text {
@@ -880,7 +914,8 @@ unsafe fn draw_bubble(
     let mut bx = ox + (SW as f32) + 9.0;
     let mut left = false;
     if bx + bw > (sc.width - sc.panel() - 6) as f32 {
-        bx = ox - 9.0 - bw;
+        bx = ox - sc.cast.followers().count() as f32*39. - 9.0 - bw;
+        if bx < 0. && (sc.cast.followers().count()>0 || sc.overview()) {return;}
         left = true;
     }
 
@@ -911,7 +946,9 @@ unsafe fn draw_bubble(
         let ch = SPIN[((t * 8.0) as usize) % SPIN.len()];
         let mut sbuf = [0u8; 4];
         let sstr = ch.encode_utf8(&mut sbuf);
-        let ob = solid_brush(argb(255, BODY));
+        let ob = solid_brush(argb(255, match sc.cast.lead {
+            1=>Rgb::new(79,139,246),2=>Rgb::new(109,111,224),_=>BODY
+        }));
         draw_str(g, sstr, res.f_spin, ob, bx + 3.0, by + bh / 2.0, res.fmt_mid);
         GdipDeleteBrush(ob as *mut GpBrush);
     }
@@ -924,55 +961,264 @@ unsafe fn draw_quota(g: *mut GpGraphics, sc: &mut Scene, bg: Rgb, res: &DrawRes)
     let now_t = sc.t;
     sc.drops.retain(|d| now_t - d.at <= 6.0);
 
-    let cw = 184.0f32;
-    let gap = 6.0f32;
-    let mut x = (sc.width as f32) - 4.0 - cw;
-    draw_card(
-        g,
-        sc,
-        bg,
-        0,
-        sc.q.as_ref(),
-        x,
-        4.0,
-        cw,
-        (sc.height - 8) as f32,
-        sc.refreshing,
-        res,
-    );
-    if sc.extra.is_some() && sc.vis > 0.01 {
-        let w = (cw + gap) * ease(sc.vis);
-        x -= w;
-        let mut st = 0u32;
-        GdipSaveGraphics(g, &mut st);
-        GdipSetClipRect(
-            g,
-            x,
-            0.0,
-            (w - gap + 1.0).max(0.0),
-            sc.height as f32,
-            CombineModeReplace,
-        );
-        draw_card(
-            g,
-            sc,
-            bg,
-            1,
-            sc.extra.as_ref(),
-            x,
-            4.0,
-            cw,
-            (sc.height - 8) as f32,
-            sc.extra_refreshing,
-            res,
-        );
-        GdipRestoreGraphics(g, st);
+    let mut right = sc.width as f32 - 4.;
+    for card in sc.cards() {
+        let span=sc.span(card);
+        if span < 1. {continue;}
+        if card==2 && sc.overview(){
+            for (i,(name,q)) in sc.profiles.iter().enumerate().rev(){
+                right-=134.;
+                draw_profile(g,res,sc,bg,right+6.,name,q,i);
+            }
+            continue;
+        }
+        right-=span;
+        let x=right+6.;
+        let (q,busy)=match card {
+            0=>(sc.q.as_ref(),sc.refreshing),
+            1=>(sc.extra.as_ref(),sc.extra_refreshing),
+            _=>(sc.codex.as_ref(),false)
+        };
+        let mut st=0;
+        GdipSaveGraphics(g,&mut st);
+        GdipSetClipRect(g,x-1.,0.,(span-4.).max(0.),sc.height as f32,CombineModeIntersect);
+        draw_card(g,sc,bg,card,q,x,4.,184.,(sc.height-8) as f32,busy,res);
+        GdipRestoreGraphics(g,st);
     }
 }
 
 fn lerp_rgb(a: Rgb, b: Rgb, f: f32) -> Rgb {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
     Rgb::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
+}
+
+// One small pixel grid per provider. Card logos are independent of animated pets.
+unsafe fn companion(g:*mut GpGraphics, id:usize, x:f32, y:f32, z:f32,
+                    t:f64, eyes:&str, look:f32, moving:bool, stale:bool) {
+    if id!=0 {hires_pet(g,id,x,y,z,t,eyes,look,moving,stale);return;}
+    let (sprite,colors) = match id {
+        _ => ([
+            "..............",
+            "..............",
+            "...BBBBBBBB...",
+            "...BBDBBDBB...",
+            ".BBBBDBBDBBBB.",
+            ".BBBBBBBBBBBB.",
+            "...BBBBBBBB...",
+            "...BBBBBBBB...",
+            "..............",
+        ], [0xffba86,0xde805b,0xde805b,0x381f28,0xfffafa,0xff9891])
+    };
+    let brushes=colors.map(|rgb|solid_brush((if stale {0xbb000000}else{0xff000000}) | rgb));
+    let put=|k:usize,u:f32,v:f32,w:f32,h:f32|{
+        GdipFillRectangle(g,brushes[k].cast(),(x+u*z).round(),(y+v*z).round(),w*z,h*z);
+    };
+    let closed=eyes=="closed" || (moving && (t%3.7)<0.12);
+    for (v,row) in sprite.iter().enumerate(){
+        let b=row.as_bytes();
+        let mut u=0;
+        while u<b.len(){
+            let c=b[u];let start=u;u+=1;
+            while u<b.len()&&b[u]==c{u+=1;}
+            if c==b'.'{continue;}
+            let k=match c{b'L'=>0,b'S'=>1,b'B'=>2,b'D'=>3,b'W'=>4,_=>5};
+            let eye=c==b'D';
+            let mut a=start as f32;
+            let r=v as f32;
+            if eye {
+                if closed && (v==5 || v==3){continue;}
+                a+=(look*0.32).clamp(-0.48,0.48);
+                if eyes=="happy" && z>1.5 {
+                    if v==5 {put(k,a,r,1.,0.7);}
+                    else {put(k,a-0.7,r,0.7,0.6);put(k,a+1.,r,0.7,0.6);}
+                    continue;
+                }
+            }
+            put(k,a,r,(u-start) as f32,1.);
+        }
+    }
+    if id==0 {
+        for col in [3.,5.,8.,10.] {put(2,col,8.,1.,1.);}
+    }
+    for b in brushes {GdipDeleteBrush(b.cast());}
+}
+
+// Antigravity star and Codex cloud, traced from Flow (Nano Banana 3) renders at
+// twice Claude's pixel density, so they draw at half the companion scale.
+const CODEX_PET:[&str;22]=[
+    "............OOOOO...........",
+    "...........OLLLLLO..........",
+    "..........OLLLBBBLO.........",
+    "......OOOOLLBBBBBBLO........",
+    ".....OLLLBLBBBBBBBBOOO......",
+    "....OLLBBLBBBBBBBBBBLLO.....",
+    "...OLLBBBBBBBBBBBBBBBBLO....",
+    "...OLBBBBBBBBBBBBBBBBBBLO...",
+    "...OLBBBBWBBBBBBBBBBBBBBO...",
+    "...OSBBBBBWBBBBBBBBBBBBBO...",
+    "..OLLSBBBBBWBBBBBBBBBBBSBO..",
+    ".OLBBBBBBBWBBBBBWWWBBBBBBBO.",
+    "OLBBBBBBBWBBBBBBBBBBBBBBBBBO",
+    "OBBBBBBPPBBBBBBBBBBPPBBBBBBO",
+    "OBBBBBBBBBBBBBBBBBBBBBBBBBSO",
+    "OSBBBBBBBBBBBBBBBBBBBBBBBBSO",
+    ".OSBBBBSBBBBBBBBBBBBSBBBBSO.",
+    "..OSSSSSSBBBBBBBBBBSSSSSSO..",
+    "...OOOOOSSSSSSSSSSSSOOOOO...",
+    "........OSSOOOOOOSSO........",
+    ".........OBO....OBO.........",
+    "..........O......O..........",
+];
+const AGY_PET:[&str;17]=[
+    ".........BB.........",
+    "........BBBB........",
+    ".......BBBBBB.......",
+    "......BBBBBBBB......",
+    ".....BBBBBBBBBB.....",
+    "..BBBBBBBBBBBBBBBB..",
+    "BBBBBBDDDBBDDDBBBBBB",
+    "BBBBBBBDBBBBDBBBBBBB",
+    "BBBBBPPBBBBBBPPBBBBB",
+    "..BBBBBBBBBBBBBBBB..",
+    ".....BBBBBBBBBB.....",
+    "......BBBBBBBB......",
+    ".......BBBBBB.......",
+    "........BBBB........",
+    "........BBBB........",
+    ".........BB.........",
+    ".........BB.........",
+];
+
+unsafe fn hires_pet(g:*mut GpGraphics, id:usize, x:f32, y:f32, z:f32,
+                    t:f64, eyes:&str, look:f32, moving:bool, stale:bool) {
+    let zz=z*0.5;
+    let (sprite,pal):(&[&str],&[(u8,u32)]) = if id==2 {
+        (&CODEX_PET,&[(b'O',0x5154b5),(b'L',0xa2a4f5),(b'B',0x6e71df),(b'S',0x5e61cd),(b'W',0xffffff),(b'P',0xff8fa7)])
+    } else {
+        (&AGY_PET,&[(b'B',0x4f8bf6),(b'D',0x141618),(b'P',0xff80a6)])
+    };
+    // keep the old 14x10 footprint: same centre, same baseline
+    let ox=x+7.*z-sprite[0].len() as f32*zz/2.;
+    let oy=y+10.*z-sprite.len() as f32*zz;
+    let brushes:Vec<_>=pal.iter().map(|&(_,rgb)|solid_brush((if stale {0xbb000000}else{0xff000000}) | rgb)).collect();
+    let alt=moving && (t*8.) as i32%2==0;
+    let closed=eyes=="closed" || (moving && (t%3.7)<0.12);
+    let shift=(look*0.64).clamp(-1.,1.).round();
+    for (v,row) in sprite.iter().enumerate(){
+        let b=row.as_bytes();
+        let mut u=0;
+        while u<b.len(){
+            let c=b[u];let start=u;u+=1;
+            while u<b.len()&&b[u]==c{u+=1;}
+            let Some(k)=pal.iter().position(|q|q.0==c) else {continue};
+            let mut a=start as f32;
+            let mut r=v as f32;
+            if (id==1 && c==b'D') || (id==2 && c==b'W') {
+                a+=shift;
+                if id==1 && closed && v==7 {continue;}
+                if id==2 && v==11 && u-start==3 && (closed || (moving && t%1.0<0.45)) {continue;}
+            }
+            if alt && id==2 && v>=19 && start<14 {r-=1.;}
+            let x0=(ox+a*zz).round(); let x1=(ox+(a+(u-start) as f32)*zz).round();
+            let y0=(oy+r*zz).round(); let y1=(oy+(r+1.)*zz).round();
+            GdipFillRectangle(g,brushes[k].cast(),x0,y0,x1-x0,y1-y0);
+        }
+    }
+    for b in brushes {GdipDeleteBrush(b.cast());}
+}
+
+// User-supplied Codex cloud, traced at source coordinates (26,18)..(410,402).
+// Native path keeps the transparent edge sharp without shipping a bitmap decoder.
+unsafe fn codex_mark(g:*mut GpGraphics,cx:f32,cy:f32,stale:bool){
+    use windows_sys::Win32::Graphics::GdiPlus::LinearGradientModeVertical;
+    GdipSetSmoothingMode(g,SmoothingModeAntiAlias);
+    let scale = 19. / 384.;
+    let x = |u:f32| cx + (u-218.)*scale;
+    let y = |v:f32| cy + (v-210.)*scale;
+    let mut p=null_mut();
+    GdipCreatePath(FillModeAlternate,&mut p);
+    let mut last=(98.,90.);
+    for (a,b,c,d,e,f) in [
+        (118.,18.,207.,-7.,262.,46.),
+        (337.,29.,399.,96.,382.,167.),
+        (436.,223.,407.,310.,337.,330.),
+        (317.,402.,231.,428.,174.,374.),
+        (99.,391.,37.,329.,54.,254.),
+        (1.,200.,26.,111.,98.,90.)
+    ] {
+        GdipAddPathBezier(p,x(last.0),y(last.1),x(a),y(b),x(c),y(d),x(e),y(f));
+        last=(e,f);
+    }
+    GdipClosePathFigure(p);
+    let a=if stale {172} else {255};
+    let colors=[argb4(a,177,167,255),argb4(a,127,166,255),argb4(a,59,66,255)];
+    let rect=RectF{X:cx-10.,Y:cy-10.,Width:20.,Height:20.};
+    let mut grad=null_mut();
+    GdipCreateLineBrushFromRect(&rect,colors[0],colors[2],LinearGradientModeVertical,WrapModeTileFlipXY,&mut grad);
+    GdipSetLinePresetBlend(grad,colors.as_ptr(),[0.,0.48,1.].as_ptr(),3);
+    GdipFillPath(g,grad.cast(),p);
+    GdipDeleteBrush(grad.cast());
+    GdipDeletePath(p);
+    let mut pen=null_mut();
+    let white=argb4(255,255,255,255);
+    GdipCreatePen1(white,1.65,UnitWorld,&mut pen);
+    let cap=solid_brush(white);
+    for stroke in [&[(131.,158.),(162.,211.),(131.,264.)][..],&[(230.,264.),(308.,264.)][..]]{
+        let mut pts=[PointF{X:0.,Y:0.};3];
+        for (i,&(u,v)) in stroke.iter().enumerate(){
+            pts[i]=PointF{X:x(u),Y:y(v)};
+            GdipFillEllipse(g,cap.cast(),x(u)-0.8,y(v)-0.8,1.6,1.6);
+        }
+        GdipDrawLines(g,pen,pts.as_ptr(),stroke.len() as i32);
+    }
+    GdipDeleteBrush(cap.cast());
+    GdipDeletePen(pen);
+    GdipSetSmoothingMode(g,SmoothingModeNone);
+}
+
+
+unsafe fn draw_profile(g: *mut GpGraphics, res: &DrawRes, sc:&Scene, bg:Rgb, x:f32, name:&str, q:&Quota, i:usize) {
+    let active = i == sc.selected;
+    let hover = sc.profile_at(sc.mouse_x as i32) == Some(i);
+    let center = sc.height as f32 / 2.;
+    let accent = Rgb::new(110,210,255);
+    let base = bg.mix(if hover {32} else {14});
+    let fill = if active {lerp_rgb(base, Rgb::new(32,119,219),0.18)} else {base};
+    let edge = if active {accent} else if hover {bg.mix(80)} else {bg.mix(30)};
+    GdipSetSmoothingMode(g,SmoothingModeAntiAlias);
+    let path = round_path(x,4.,128.,sc.height as f32-8.,6.);
+    let brush = solid_brush(argb(255,fill));
+    let mut pen = null_mut();
+    GdipCreatePen1(argb(255,edge),1.,UnitWorld,&mut pen);
+    GdipFillPath(g,brush.cast(),path);
+    GdipDrawPath(g,pen,path);
+    GdipDeletePen(pen);
+    GdipDeleteBrush(brush.cast());
+    GdipDeletePath(path);
+    let stale = q.age() > 2400.;
+    codex_mark(g,x+15.,center,stale);
+    let title = if name.chars().count()>10 {format!("{}…",name.chars().take(9).collect::<String>())} else {name.to_owned()};
+    let head = solid_brush(if active {argb(255,accent)} else {argb4(255,237,241,249)});
+    let muted = solid_brush(argb4(255,168,181,197));
+    let mut clip = 0;
+    GdipSaveGraphics(g,&mut clip);
+    GdipSetClipRect(g,x+26.,4.,101.,sc.height as f32-8.,CombineModeIntersect);
+    draw_str(g,&title,res.f_pct,head,x+28.,center-7.,res.fmt_mid);
+    for (row, used) in [q.su,q.wu].into_iter().enumerate() {
+        let tag = if row==0 {lang::t("5h","5s")} else {lang::t("wk","hf")};
+        let u = x + 26. + row as f32 * 49.;
+        let missing = used < 0 || q.row_reset(row);
+        let value = if missing {"—".into()} else {lang::pct(100-used)};
+        let color = if missing || stale {argb4(255,173,181,194)} else if used>=85 {argb4(255,255,143,128)}
+                    else if used>=60 {argb4(255,255,207,111)} else {argb4(255,153,226,165)};
+        let fg = solid_brush(color);
+        draw_str(g,tag,res.f_label,muted,u,center+7.,res.fmt_mid);
+        draw_str(g,&value,res.f_label,fg,u+14.,center+7.,res.fmt_mid);
+        GdipDeleteBrush(fg.cast());
+    }
+    GdipRestoreGraphics(g,clip);
+    GdipDeleteBrush(head.cast());
+    GdipDeleteBrush(muted.cast());
 }
 
 /// Card logo centered at (cx, cy): Perch's tiny mascot (card 0) or Gemini's sparkle (others).
@@ -1010,7 +1256,7 @@ unsafe fn draw_logo(g: *mut GpGraphics, card: usize, cx: f32, cy: f32, stale: bo
         }
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     } else {
-        // four-point sparkle, concave sides, blue core with glowing top-right / bottom-left tips
+        // four-point sparkle, concave sides, one flat blue
         let r = 8.5f32;
         let a = if stale { 140 } else { 255 };
         let mut p: *mut GpPath = null_mut();
@@ -1029,28 +1275,9 @@ unsafe fn draw_logo(g: *mut GpGraphics, card: usize, cx: f32, cy: f32, stale: bo
             );
         }
         GdipClosePathFigure(p);
-        let gr = r * 0.6; // gradient fits inside the star so the glow lands on its arms
-        let rect = RectF { X: cx - gr, Y: cy - gr, Width: 2.0 * gr, Height: 2.0 * gr };
-        let mut lg: *mut GpLineGradient = null_mut();
-        GdipCreateLineBrushFromRect(
-            &rect,
-            argb4(a, 210, 150, 235),
-            argb4(a, 140, 205, 250),
-            LinearGradientModeBackwardDiagonal,
-            WrapModeTileFlipXY,
-            &mut lg,
-        );
-        // blue core, a soft glow toward the top-right (pink-violet) and bottom-left (light cyan) tips
-        let cols = [
-            argb4(a, 210, 150, 235),
-            argb4(a, 110, 155, 250),
-            argb4(a, 110, 155, 250),
-            argb4(a, 140, 205, 250),
-        ];
-        let pos = [0.0f32, 0.45, 0.55, 1.0];
-        GdipSetLinePresetBlend(lg, cols.as_ptr(), pos.as_ptr(), 4);
-        GdipFillPath(g, lg as *mut GpBrush, p);
-        GdipDeleteBrush(lg as *mut GpBrush);
+        let br = solid_brush(argb4(a, 79, 139, 246));
+        GdipFillPath(g, br as *mut GpBrush, p);
+        GdipDeleteBrush(br as *mut GpBrush);
         GdipDeletePath(p);
     }
 }
@@ -1089,11 +1316,58 @@ unsafe fn draw_card(
     let stale = q.is_none_or(|qq| qq.age() > max_age);
     // refreshing: the logo hops 0..2 px
     let hop = if busy { -((2.0 * (sc.t * 6.0).sin().abs()).round() as f32) } else { 0.0 };
-    draw_logo(g, card, rx + 13.0, ((h as f32) / 2.0).round() + hop, stale, bg.mix(14));
+    if card==2 {
+        codex_mark(g, rx + 13., h as f32 / 2. - 1., stale);
+        let count = sc.profiles.len();
+        if count > 1 {
+            for i in 0..count {
+                let dot = solid_brush(if i == sc.selected {argb4(255,111,219,255)} else {argb4(255,112,125,143)});
+                GdipFillRectangle(g, dot.cast(), rx+12.+5.*i as f32-2.5*(count-1) as f32, h as f32/2.+9., 2., 2.);
+                GdipDeleteBrush(dot.cast());
+            }
+        }
+    } else {draw_logo(g, card, rx + 13.0, ((h as f32) / 2.0).round() + hop, stale, bg.mix(14));}
 
     let dim = solid_brush(argb4(255, 150, 150, 150));
     let fg = solid_brush(argb4(255, 236, 236, 236));
     let track = solid_brush(argb(255, bg.mix(38)));
+
+    // The numbers are old and only the user can fix it: say what to do instead of showing them
+    if card < 2 && stale && sc.trouble[card] != 0 {
+        let (title, todo) = match (card, sc.trouble[card]) {
+            (1, _) => (lang::t("Signed out", "Oturum kapalı"), lang::t("open agy, sign in", "agy'yi aç, giriş yap")),
+            (_, 1) => (lang::t("Needs setup", "Kurulum bekliyor"), lang::t("open claude once", "claude'u bir kez aç")),
+            (_, 2) => (lang::t("Folder not trusted", "Klasöre güven yok"), lang::t("hover for details", "ayrıntı için üstüne gel")),
+            _ => (lang::t("Signed out", "Oturum kapalı"), lang::t("open claude, /login", "claude'u aç, /login yaz")),
+        };
+        let mid = (h as f32 / 2.0).round();
+        draw_str(g, title, res.f_label, fg, rx + 25.0, mid - 7.0, res.fmt_mid);
+        draw_str(g, todo, res.f_cd, dim, rx + 25.0, mid + 7.0, res.fmt_mid);
+        GdipDeleteBrush(dim as *mut GpBrush);
+        GdipDeleteBrush(fg as *mut GpBrush);
+        GdipDeleteBrush(track as *mut GpBrush);
+        GdipSetSmoothingMode(g, SmoothingModeNone);
+        return;
+    }
+
+    // A Codex profile with nothing left: its name and when it comes back, instead of two empty bars
+    if card == 2 {
+        if let (Some(qq), Some((name, _))) = (q, sc.profiles.get(sc.selected)) {
+            if qq.back_at().is_some_and(|t| t > crate::time_util::now_unix_secs()) {
+                let mid = (h as f32 / 2.0).round();
+                let rt = if qq.wu >= 100 { &qq.wr } else { &qq.sr };
+                let left = quota::left_text(rt, qq.at);
+                let back = if lang::is_tr() { format!("dönüş {}", left) } else { format!("back in {}", left) };
+                draw_str(g, name, res.f_label, fg, rx + 25.0, mid - 7.0, res.fmt_mid);
+                draw_str(g, &back, res.f_cd, dim, rx + 25.0, mid + 7.0, res.fmt_mid);
+                GdipDeleteBrush(dim as *mut GpBrush);
+                GdipDeleteBrush(fg as *mut GpBrush);
+                GdipDeleteBrush(track as *mut GpBrush);
+                GdipSetSmoothingMode(g, SmoothingModeNone);
+                return;
+            }
+        }
+    }
 
     for i in 0..2 {
         let y = ((h as f32) / 2.0 + if i == 0 { -7.0 } else { 7.0 }).round();
@@ -1107,7 +1381,7 @@ unsafe fn draw_card(
         let used = match q {
             None => -1,
             // the window has reset since the reading: it is full again until the next read confirms it
-            Some(qq) if qq.row_reset(i) => 0,
+            Some(qq) if qq.row_reset(i) => if card==2 || qq.wu>=100 {-1} else {0},
             Some(qq) => {
                 if i == 0 { qq.su } else { qq.wu }
             }
@@ -1118,7 +1392,7 @@ unsafe fn draw_card(
         let bh = 5.0f32;
         let b_right = bx + bw;
 
-        let drop_b = sc.drops.iter().find(|d| d.card == card && d.row == i);
+        let drop_b = sc.drops.iter().filter(|_|!q.is_some_and(|v|v.wu>=100)).find(|d| d.card == card && d.row == i);
         let bp = round_path(bx, by, bw, bh, 2.5);
         GdipFillPath(g, track as *mut GpBrush, bp);
 
@@ -1239,11 +1513,17 @@ unsafe fn draw_card(
         GdipDeletePath(bp);
 
         let cd = match q {
+            Some(qq) if card!=1 && qq.wu>=100 && i==0 && !qq.row_reset(1) =>
+                lang::t("Weekly cap","Hf. sınırı").to_string(),
             None => String::new(),
             Some(qq) => quota::left_text(if i == 0 { &qq.sr } else { &qq.wr }, qq.at),
         };
         if !cd.is_empty() && drop_b.is_none_or(|db| sc.t - db.at >= 3.5) {
-            draw_str(g, &cd, res.f_cd, dim, b_right + 6.0, y, res.fmt_mid);
+            // amber: at this pace the quota ends well before this reset
+            let short = !stale && q.is_some_and(|qq| qq.runs_out(i).is_some());
+            let amber = solid_brush(argb4(255, 232, 172, 74));
+            draw_str(g, &cd, res.f_cd, if short { amber } else { dim }, b_right + 6.0, y, res.fmt_mid);
+            GdipDeleteBrush(amber as *mut GpBrush);
         }
 
         let s = if used < 0 {
@@ -1316,6 +1596,10 @@ pub fn render_shots(exe_dir: &Path, out_path: &str, busy: bool) -> i32 {
         "sleep", "tea", "book", "butterfly", "wave", "think", "tool", "wait", "done", "pet",
         "yawn", "bubbles", "star", "focus",
     ];
+    let morph = std::env::args().any(|x|x=="--morph-preview");
+    let cast_preview = morph || std::env::args().any(|x|x=="--cast-preview");
+    let preview = cast_preview || std::env::args().any(|x|x=="--profiles-preview");
+    let names: &[&str] = if morph {&["tool";90]} else if cast_preview {&["tool","tool","tool","tool","idle"]} else if preview { &["wave","idle"] } else { &names };
     let w = 920i32;
     let h = 40i32;
     let q = Quota::load(exe_dir);
@@ -1343,9 +1627,28 @@ pub fn render_shots(exe_dir: &Path, out_path: &str, busy: bool) -> i32 {
         for (i, &n) in names.iter().enumerate() {
             let mut sc = Scene::new(w, 3);
             sc.q = q.clone();
+            if preview || std::env::args().any(|x|x=="--demo-codex"){
+                sc.codex=Some(Quota{su:24,wu:45,sr:crate::time_util::format_local_reset(crate::time_util::now_unix_secs()+7200,false),wr:crate::time_util::format_local_reset(crate::time_util::now_unix_secs()+180000,true),at:crate::time_util::now_unix_secs(),pool:None});
+                let q = sc.codex.clone().unwrap();
+                sc.profiles = vec![("default".into(), Quota{su:33,wu:82,..q.clone()}),
+                    ("personal".into(), q.clone()), ("third".into(), Quota{su:91,wu:46,..q})];
+                sc.selected = 1;
+                if !preview && i < 3 {sc.overview_until = 10.;sc.show_extra(10.);sc.vis=1.;}
+                sc.pin=true;
+            }
             sc.extra = Quota::load_extras(exe_dir);
+            if preview {
+                let demo = sc.codex.clone().unwrap();
+                sc.q = Some(Quota{su:0,wu:0,..demo.clone()});
+                sc.extra = Some(Quota{su:0,wu:44,..demo});
+                sc.profiles[0].1.su = 0;
+                sc.profiles[0].1.wu = 0;
+                if i == 1 { sc.overview_until = 10.; }
+                sc.vis = 1.;
+                sc.show_extra(10.);
+            }
             sc.night_override = Some(n == "sleep" || n == "star");
-            let mx = (120 + (i as i32) * 25) as f64;
+            let mx = if preview { 38. } else { (120 + (i as i32) * 25) as f64 };
             sc.mx = mx;
             sc.tx = mx;
 
@@ -1403,6 +1706,54 @@ pub fn render_shots(exe_dir: &Path, out_path: &str, busy: bool) -> i32 {
                 sc.t = 1.309;
             }
 
+            if std::env::args().any(|x|x=="--demo-pace") {
+                let now=crate::time_util::now_unix_secs();
+                let at=|h:i64,d:bool|crate::time_util::format_local_reset(now+h*3600,d);
+                sc.vis=1.;
+                sc.q=Some(Quota{su:55,wu:40,sr:at(3,false),wr:at(100,true),at:now,pool:None});
+                sc.extra=Some(Quota{su:20,wu:70,sr:at(3,false),wr:at(100,true),at:now,pool:None});
+                let q=sc.q.clone().unwrap();
+                sc.say_text(&[
+                    crate::window::pace_text(q.runs_out(0).unwrap_or(0),0),
+                    crate::window::pace_text(now+30*3600,1),
+                    format!("Claude {} · Codex {}",crate::window::left_label(8),lang::pct(76)),
+                ][i%3],60.);
+            }
+            if std::env::args().any(|x|x=="--demo-trouble") {
+                sc.trouble=[[3,3],[1,3],[2,3]][i%3];
+                sc.vis=1.;
+                for q in [&mut sc.q,&mut sc.extra] {
+                    *q=Some(Quota{su:20,wu:94,sr:String::new(),wr:String::new(),at:1,pool:None});
+                }
+            }
+
+            if cast_preview {
+                let id = if morph {[2,1,0][i/30]}else{[0,2,1,2,2][i]};
+                sc.cast.primary=id;
+                sc.cast.lead=id;
+                sc.cast.live=if i==3 {[true;3]}else{[false;3]};
+                sc.detail=if morph {["Edit","@agy","@codex"][id]}else{["Edit","@codex","@agy","@codex",""][i]}.into();
+                sc.busy=if i==3 {3} else {1};
+                sc.overview_until=if i==4 {10.} else {0.};
+                sc.q=Some(Quota{su:36,wu:32,..sc.q.take().unwrap()});
+                sc.mx=if i==3 {117.}else{38.};
+                sc.t=1.8;
+                if morph {
+                    sc.cast.live=[false;3];
+                    sc.cast.old=[0,2,1][i/30];
+                    sc.t=1.+i as f64*0.05;
+                    sc.cast.changed=Some(1.+(i/30) as f64*1.5);
+                    sc.busy=1;
+                    sc.overview_until=0.;
+                    sc.mx=60.;
+                    sc.vis=0.;
+                    sc.pin=false;
+                    if sc.cast.progress(sc.t)<0.5 {
+                        sc.cast.primary=sc.cast.old;
+                        sc.detail=["Edit","@agy","@codex"][sc.cast.old].into();
+                    }
+                }
+            }
             let mut container = 0u32;
             GdipBeginContainer2(g, &mut container);
             GdipTranslateWorldTransform(g, 0.0, (h * (i as i32)) as f32, MatrixOrderPrepend);
